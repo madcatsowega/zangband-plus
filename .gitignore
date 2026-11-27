@@ -1,0 +1,16 @@
+# Build outputs
+*.o
+zangband
+src/lua/tolua
+src/lua/tolua.host
+config.log
+config.status
+.makefiles
+.default_path
+src/main-sdl12.c.bak
+
+# Staged OPK binaries & duplicated runtime assets
+dist/zangband.opk
+dist/opk-root/zangband.bin
+dist/opk-root/lib/
+dist/opk-root/libs/

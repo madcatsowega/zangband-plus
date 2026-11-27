@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=ZAngband+
+Comment=ZAngband 2.7.6 SDL2 + GC200 Isometric & Graphical UI (RetroFW 2.3+)
+Exec=zangband.sh
+Terminal=false
+Type=Application
+StartupNotify=true
+Icon=zang
+Categories=games;
