@@ -1,10 +1,12 @@
-# ZAngband+
+# ZAngband+ *(Beta)*
+
+> **Status: Active Beta / Work in Progress.** ZAngband+ is very playable on the RS-97 Plus, but still under active playtesting and polish — expect occasional UI/tileset quirks while bugs are worked out.
+>
+> **Requirements:** Uses **SDL2** (`libSDL2`, `libSDL2_ttf`, `libSDL2_image`) with the `retrofw` video driver and Vivante GC200 2D GPU renderer. Requires **[RetroFW 2.3+](https://github.com/madcatsowega/retrofw-2.3-plus)** (`madcatsowega/retrofw-2.3-plus`) to run.
 
 **ZAngband+** is a modern **SDL2 + Vivante GC200 hardware-accelerated** handheld port of **ZAngband 2.7.6** for the **RS-97 Plus** (Ingenic JZ4760B, `320×480` IPS panel) running **[RetroFW 2.3+](https://github.com/madcatsowega/retrofw-2.3-plus)**.
 
 Built from the ground up for D-pad and handheld buttons — with 3D isometric terrain, David Gervais `32×32` sprites, real-time GC200 radial torchlight & combat VFX, Caves of Qud-style 8-way movement, a context-aware Smart `A` button, and native graphical menus so you almost never have to touch an on-screen keyboard.
-
-> **Requirements:** Uses **SDL2** (`libSDL2`, `libSDL2_ttf`, `libSDL2_image`) with the `retrofw` video driver and Vivante GC200 2D GPU renderer. Requires **[RetroFW 2.3+](https://github.com/madcatsowega/retrofw-2.3-plus)** (`madcatsowega/retrofw-2.3-plus`) to run.
 
 ---
 
