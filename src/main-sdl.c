@@ -69,6 +69,10 @@
 #define ACT_OVERMAP   (-12)
 #define ACT_SPELL     (-13)
 #define ACT_QCAST     (-14)
+#define ACT_AUTOEXP   (-15)
+#define ACT_MSGLOG    (-16)
+#define ACT_MONINFO   (-17)
+#define ACT_SFX       (-18)
 
 /* Isometric tile sheet constants (64x80 tiles, 16 cols x 40 rows) */
 #define ISO_TW         64
@@ -127,6 +131,7 @@ static int rf_zoom      = ZOOM_MEDIUM;
 static int rf_minimap   = 1;
 static int rf_isopad    = 0;
 static int rf_scale     = 0;
+static int rf_sfx       = 1;
 
 cptr help_sdl[] =
 {
@@ -161,11 +166,15 @@ static int curs_x = 0, curs_y = 0;
 static int curs_vis = 1;
 static int term_dirty = 1;
 
-/* Shoulder modifier state for Caves of Qud-style Tap vs. Hold */
+/* Shoulder & Y modifier state for Caves of Qud-style Tap vs. Hold */
 static int mod_l_held = 0;
 static int mod_l_used = 0;
 static int mod_r_held = 0;
 static int mod_r_used = 0;
+static int mod_y_held = 0;
+static int mod_y_used = 0;
+static int map_writes_this_frame = 0;
+static int title_show_credits = 0;
 
 /* Transient spell/arrow projectile overlay */
 #define MAX_PROJ 24
@@ -267,7 +276,10 @@ typedef enum {
 	UI_SPELL,
 	UI_FLOOR,
 	UI_OVERMAP,
-	UI_STORE_INFO
+	UI_STORE_INFO,
+	UI_BIND_WHEEL,
+	UI_MON_INFO,
+	UI_MSGLOG
 } ui_mode_t;
 
 static ui_mode_t ui_mode = UI_NONE;
@@ -323,6 +335,46 @@ static int ui_info_from_floor = 0;
 static int omap_pan_x = 0;
 static int omap_pan_y = 0;
 
+/* Visual Hold-Y 4-Slot Quick-Action Wheel (0=Up, 1=Right, 2=Down, 3=Left) */
+#define WHEEL_EMPTY 0
+#define WHEEL_ITEM  1
+#define WHEEL_SPELL 2
+
+typedef struct {
+	int kind;           /* WHEEL_EMPTY / WHEEL_ITEM / WHEEL_SPELL */
+	int item_cmd;       /* 'q', 'r', 'a', 'u', 'z', 'E', 'f', 'A', 'w' */
+	int item_kidx;      /* k_idx to match live slot in pack/equip */
+	int spell_realm;    /* 1..7 */
+	int spell_idx;      /* 0..31 */
+	char label[24];
+} wheel_slot_t;
+
+static wheel_slot_t wheel_slots[4];
+static wheel_slot_t wheel_pending_bind;
+static ui_mode_t wheel_bind_return = UI_NONE;
+
+/* Graphical Monster Lore & Message Log state */
+static int ui_mon_ridx = 0;
+static int ui_msg_scroll = 0;
+
+/* BFS Auto-Explore & Map Auto-Travel state */
+#define AUTO_NONE    0
+#define AUTO_EXPLORE 1
+#define AUTO_TRAVEL  2
+static int auto_mode = AUTO_NONE;
+static int auto_tx = 0, auto_ty = 0;
+static int auto_start_hp = 0;
+static int auto_prev_x = -1, auto_prev_y = -1;
+static int auto_stuck = 0;
+static Uint32 auto_next_tick = 0;
+
+#define BFS_WIN 96
+#define BFS_SZ  (BFS_WIN * BFS_WIN)
+static byte  bfs_vis[BFS_SZ];
+static short bfs_qx[BFS_SZ];
+static short bfs_qy[BFS_SZ];
+static byte  bfs_dir[BFS_SZ];
+
 /* Graphical Inventory / Equipment state */
 #define MAX_UI_INV 64
 typedef struct {
@@ -367,22 +419,24 @@ typedef struct { const char *name; int ch; int ctrl; } cmd_item_t;
 typedef struct { const char *title; const cmd_item_t *items; int n; } cmd_page_t;
 
 static const cmd_item_t cmds_action[] = {
+	{ "Auto-Explore  (R+A)",   ACT_AUTOEXP,   0 },
 	{ "Inventory / Equip (Y)", ACT_INVEN,     0 },
-	{ "Equipment Tab",         ACT_EQUIP,     0 },
+	{ "Spellbook / Cast (m)",  ACT_SPELL,     0 },
+	{ "Quick-Cast Last",       ACT_QCAST,     0 },
 	{ "Character Sheet",       ACT_CHAR,      0 },
+	{ "Monster Lore",          ACT_MONINFO,   0 },
+	{ "Overhead Map (Travel)", ACT_OVERMAP,   0 },
+	{ "Message / Combat Log",  ACT_MSGLOG,    0 },
 	{ "Rest Until Healed",     ACT_REST_FULL, 0 },
 	{ "Get / Pick up    (g)",  ACT_PICKUP,    0 },
 	{ "Open door/chest  (o)",  'o',           0 },
 	{ "Close door       (c)",  'c',           0 },
 	{ "Search           (s)",  's',           0 },
-	{ "Spellbook / Cast (m)",  ACT_SPELL,     0 },
-	{ "Quick-Cast Last",       ACT_QCAST,     0 },
 	{ "Look around      (l)",  'l',           0 },
 	{ "Target monster   (*)",  '*',           0 },
 	{ "Go down stairs   (>)",  '>',           0 },
 	{ "Go up stairs     (<)",  '<',           0 },
 	{ "Disarm trap      (D)",  'D',           0 },
-	{ "Overhead Map     (M)",  ACT_OVERMAP,   0 },
 	{ "Cycle View Mode",       ACT_VIEW,      0 },
 	{ "Cycle Zoom Level",      ACT_ZOOM,      0 },
 };
@@ -393,7 +447,8 @@ static char lab_zoom[48];
 static char lab_minimap[48];
 static char lab_isopad[48];
 static char lab_scale[48];
-static cmd_item_t cmds_sys_live[16];
+static char lab_sfx[48];
+static cmd_item_t cmds_sys_live[18];
 static int n_sys_live = 0;
 
 static void build_sys_menu(void)
@@ -430,14 +485,20 @@ static void build_sys_menu(void)
 	cmds_sys_live[i].ctrl = 0;
 	i++;
 
+	sprintf(lab_sfx, "Sound SFX: %s", rf_sfx ? "On" : "Off");
+	cmds_sys_live[i].name = lab_sfx;
+	cmds_sys_live[i].ch = ACT_SFX;
+	cmds_sys_live[i].ctrl = 0;
+	i++;
+
 	cmds_sys_live[i].name = "Controls Help";
 	cmds_sys_live[i].ch = ACT_HELP; cmds_sys_live[i].ctrl = 0; i++;
 	cmds_sys_live[i].name = "Character Sheet";
 	cmds_sys_live[i].ch = ACT_CHAR; cmds_sys_live[i].ctrl = 0; i++;
+	cmds_sys_live[i].name = "Message Log";
+	cmds_sys_live[i].ch = ACT_MSGLOG; cmds_sys_live[i].ctrl = 0; i++;
 	cmds_sys_live[i].name = "Options            (=)";
 	cmds_sys_live[i].ch = '='; cmds_sys_live[i].ctrl = 0; i++;
-	cmds_sys_live[i].name = "Messages        Ctrl-P";
-	cmds_sys_live[i].ch = 'p'; cmds_sys_live[i].ctrl = 1; i++;
 	cmds_sys_live[i].name = "Game Help          (?)";
 	cmds_sys_live[i].ch = '?'; cmds_sys_live[i].ctrl = 0; i++;
 	cmds_sys_live[i].name = "Save Game       Ctrl-S";
@@ -493,7 +554,8 @@ static const cmd_item_t cmds_info[] = {
 	{ "Character Sheet", ACT_CHAR, 0 },
 	{ "Full Char  (C)",  'C', 0 },
 	{ "Overhead Map",    ACT_OVERMAP, 0 },
-	{ "Messages CtrlP",  'p', 1 },
+	{ "Monster Lore",    ACT_MONINFO, 0 },
+	{ "Message Log",     ACT_MSGLOG, 0 },
 	{ "Knowledge  (~)",  '~', 0 },
 	{ "Quests  Ctrl-Q",  'q', 1 },
 	{ "Help       (?)",  '?', 0 },
@@ -518,6 +580,9 @@ static const int n_cmd_pages = (int)(sizeof cmd_pages / sizeof cmd_pages[0]);
 static void present_all(void);
 static int load_iso_style(int style);
 static int grid_shop_overlay(int x, int y);
+static int is_map_graphical_active(void);
+static void get_map_center(int *cx, int *cy, int *has_look, int *lx, int *ly);
+static int is_yn_prompt(const char *s);
 
 /* ------------------------------------------------------------------ */
 /* Preferences                                                        */
@@ -540,6 +605,7 @@ static void rf_save_prefs(void)
 {
 	char path[1024];
 	FILE *fp;
+	int i;
 	rf_prefs_path(path, 1024);
 	fp = fopen(path, "w");
 	if (!fp) return;
@@ -548,12 +614,23 @@ static void rf_save_prefs(void)
 	fprintf(fp, "minimap=%d\n", rf_minimap);
 	fprintf(fp, "isopad=%d\n", rf_isopad);
 	fprintf(fp, "scale=%d\n", rf_scale);
+	fprintf(fp, "sfx=%d\n", rf_sfx);
+	for (i = 0; i < 4; i++)
+	{
+		if (wheel_slots[i].kind != WHEEL_EMPTY)
+		{
+			fprintf(fp, "w%d=%d,%d,%d,%d,%d,%s\n", i,
+			        wheel_slots[i].kind, wheel_slots[i].item_cmd,
+			        wheel_slots[i].item_kidx, wheel_slots[i].spell_realm,
+			        wheel_slots[i].spell_idx, wheel_slots[i].label);
+		}
+	}
 	fclose(fp);
 }
 
 static void rf_load_prefs(void)
 {
-	char path[1024], line[128];
+	char path[1024], line[160];
 	FILE *fp;
 	const char *e;
 
@@ -562,6 +639,8 @@ static void rf_load_prefs(void)
 	rf_minimap = 1;
 	rf_isopad = 0;
 	rf_scale = 0;
+	rf_sfx = 1;
+	memset(wheel_slots, 0, sizeof(wheel_slots));
 
 	rf_prefs_path(path, 1024);
 	fp = fopen(path, "r");
@@ -579,6 +658,26 @@ static void rf_load_prefs(void)
 				rf_isopad = atoi(line + 7);
 			else if (strncmp(line, "scale=", 6) == 0)
 				rf_scale = atoi(line + 6);
+			else if (strncmp(line, "sfx=", 4) == 0)
+				rf_sfx = atoi(line + 4);
+			else if (line[0] == 'w' && line[1] >= '0' && line[1] <= '3' && line[2] == '=')
+			{
+				int wi = line[1] - '0';
+				int k, ic, ki, sr, si;
+				char lbl[24];
+				lbl[0] = '\0';
+				if (sscanf(line + 3, "%d,%d,%d,%d,%d,%23[^\r\n]",
+				           &k, &ic, &ki, &sr, &si, lbl) >= 5)
+				{
+					wheel_slots[wi].kind = k;
+					wheel_slots[wi].item_cmd = ic;
+					wheel_slots[wi].item_kidx = ki;
+					wheel_slots[wi].spell_realm = sr;
+					wheel_slots[wi].spell_idx = si;
+					strncpy(wheel_slots[wi].label, lbl, sizeof(wheel_slots[wi].label) - 1);
+					wheel_slots[wi].label[sizeof(wheel_slots[wi].label) - 1] = '\0';
+				}
+			}
 		}
 		fclose(fp);
 	}
@@ -593,6 +692,179 @@ static void rf_load_prefs(void)
 	if (rf_scale < 0 || rf_scale >= rf_n_scales) rf_scale = 0;
 	rf_minimap = rf_minimap ? 1 : 0;
 	rf_isopad = rf_isopad ? 1 : 0;
+	rf_sfx = rf_sfx ? 1 : 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Procedural Retro SDL2 Sound Effects Engine (SDL_QueueAudio)        */
+/* ------------------------------------------------------------------ */
+
+static SDL_AudioDeviceID sfx_dev = 0;
+static Uint32 sfx_lfsr = 0xACE1u;
+
+static void sfx_init(void)
+{
+	SDL_AudioSpec want, have;
+	if (sfx_dev) return;
+	if (!(SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO))
+	{
+		if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) return;
+	}
+	memset(&want, 0, sizeof(want));
+	want.freq = 22050;
+	want.format = AUDIO_S16SYS;
+	want.channels = 1;
+	want.samples = 512;
+	want.callback = NULL; /* Push via SDL_QueueAudio: zero thread contention */
+	sfx_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+	if (sfx_dev)
+		SDL_PauseAudioDevice(sfx_dev, 0);
+}
+
+static void sfx_shutdown(void)
+{
+	if (sfx_dev)
+	{
+		SDL_CloseAudioDevice(sfx_dev);
+		sfx_dev = 0;
+	}
+}
+
+static void sfx_queue_tone(int f0, int f1, int ms, int vol, int noise_pct)
+{
+	static Sint16 buf[4096];
+	int n = (22050 * ms) / 1000;
+	int i;
+	Uint32 phase = 0;
+
+	if (!rf_sfx || !sfx_dev || n <= 0) return;
+	if (n > 4096) n = 4096;
+	/* Avoid runaway queue buildup on rapid auto-run/combat */
+	if (SDL_GetQueuedAudioSize(sfx_dev) > 12000)
+		SDL_ClearQueuedAudio(sfx_dev);
+
+	for (i = 0; i < n; i++)
+	{
+		int freq = f0 + ((f1 - f0) * i) / n;
+		int env, tri, ns, samp;
+		Uint32 step;
+
+		if (freq < 40) freq = 40;
+		step = (Uint32)(((Uint32)freq * 2971u)); /* ~2^16 / 22050 * 1000 scaled */
+		phase += (step << 6);
+
+		/* Smooth triangle wave from top 16 bits of phase */
+		{
+			Uint32 p16 = (phase >> 16) & 0xFFFFu;
+			tri = (p16 < 32768u) ? ((int)p16 - 16384) : (49151 - (int)p16);
+			tri = (tri * 2);
+		}
+
+		/* Soft attack + exponential-like decay envelope */
+		if (i < 44) env = (i * 256) / 44;
+		else        env = ((n - i) * 256) / n;
+		env = (env * env) >> 8;
+
+		if (noise_pct > 0)
+		{
+			sfx_lfsr = (sfx_lfsr >> 1) ^ (-(sfx_lfsr & 1u) & 0xB400u);
+			ns = (int)((sfx_lfsr & 0xFFFFu)) - 32768;
+			samp = (tri * (100 - noise_pct) + ns * noise_pct) / 100;
+		}
+		else
+		{
+			samp = tri;
+		}
+
+		samp = (samp * vol * env) >> 16;
+		if (samp > 26000) samp = 26000;
+		if (samp < -26000) samp = -26000;
+		buf[i] = (Sint16)samp;
+	}
+
+	SDL_QueueAudio(sfx_dev, buf, (Uint32)(n * (int)sizeof(Sint16)));
+}
+
+static void sfx_trigger(int v)
+{
+	if (!rf_sfx || !sfx_dev) return;
+	switch (v)
+	{
+		case SOUND_HIT:
+		case SOUND_BITE:
+		case SOUND_CLAW:
+		case SOUND_CRUSH:
+			sfx_queue_tone(210, 85, 55, 110, 45);
+			break;
+		case SOUND_MISS:
+		case SOUND_HITWALL:
+			sfx_queue_tone(320, 170, 35, 55, 60);
+			break;
+		case SOUND_KILL:
+		case SOUND_N_KILL:
+			sfx_queue_tone(440, 290, 65, 95, 15);
+			sfx_queue_tone(587, 660, 75, 90, 0);
+			break;
+		case SOUND_U_KILL:
+		case SOUND_LEVEL:
+		case SOUND_QUEST:
+		case SOUND_WINNER:
+			sfx_queue_tone(523, 523, 65, 105, 0);
+			sfx_queue_tone(659, 659, 65, 105, 0);
+			sfx_queue_tone(784, 1046, 125, 110, 0);
+			break;
+		case SOUND_QUAFF:
+		case SOUND_HEAL:
+		case SOUND_X_HEAL:
+		case SOUND_EAT:
+			sfx_queue_tone(392, 587, 55, 85, 0);
+			sfx_queue_tone(587, 784, 70, 80, 0);
+			break;
+		case SOUND_ZAP:
+		case SOUND_SCROLL:
+		case SOUND_TELEPORT:
+		case SOUND_TPOTHER:
+		case SOUND_M_SPELL:
+		case SOUND_ATK_SPELL:
+			sfx_queue_tone(780, 340, 95, 85, 10);
+			break;
+		case SOUND_BALL:
+		case SOUND_BREATH:
+		case SOUND_EXPLODE:
+		case SOUND_ROCKET:
+			sfx_queue_tone(180, 55, 120, 120, 75);
+			break;
+		case SOUND_BUY:
+		case SOUND_SELL:
+			sfx_queue_tone(988, 988, 40, 85, 0);
+			sfx_queue_tone(1318, 1318, 70, 90, 0);
+			break;
+		case SOUND_OPENDOOR:
+		case SOUND_SHUTDOOR:
+		case SOUND_DIG:
+			sfx_queue_tone(160, 115, 45, 75, 55);
+			break;
+		case SOUND_SHOOT:
+			sfx_queue_tone(640, 240, 45, 80, 40);
+			break;
+		case SOUND_STUDY:
+			sfx_queue_tone(440, 660, 80, 85, 0);
+			break;
+		case SOUND_TPLEVEL:
+		case SOUND_FALL:
+			sfx_queue_tone(420, 210, 110, 85, 10);
+			break;
+		case SOUND_WARN:
+		case SOUND_FAIL:
+		case SOUND_ILLEGAL:
+			sfx_queue_tone(240, 190, 75, 90, 0);
+			break;
+		case SOUND_DEATH:
+			sfx_queue_tone(310, 95, 220, 115, 25);
+			break;
+		default:
+			break;
+	}
 }
 
 /* ------------------------------------------------------------------ */
@@ -1595,6 +1867,14 @@ static void get_smart_action(smart_act_t *act)
 			return;
 		}
 	}
+	/* 8. Visible tracked target + Quick-Cast spell set -> Cast at target */
+	if (p_ptr->health_who > 0 && m_list[p_ptr->health_who].ml &&
+	    qcast_book && qcast_spell)
+	{
+		sprintf(act->label, "Cast %.10s", qcast_name[0] ? qcast_name : "Spell");
+		act->key1 = -2; /* sentinel: fire quick-cast */
+		return;
+	}
 }
 
 /* ------------------------------------------------------------------ */
@@ -1741,10 +2021,11 @@ static void build_item_actions(const ui_inv_item_t *it)
 			break;
 	}
 
-	add_iact("Examine",  -1,  0);
-	add_iact("Drop",     'd', 0);
-	add_iact("Throw",    'v', 0);
-	add_iact("Destroy",  'k', 0);
+	add_iact("Examine",       -1,  0);
+	add_iact("Bind Y-Wheel",  -2,  0);
+	add_iact("Drop",          'd', 0);
+	add_iact("Throw",         'v', 0);
+	add_iact("Destroy",       'k', 0);
 }
 
 static void open_graphical_inventory(int tab)
@@ -1889,6 +2170,457 @@ static void open_graphical_overmap(void)
 	omap_pan_y = p_ptr->py;
 	ui_mode = UI_OVERMAP;
 	present_all();
+}
+
+static void open_graphical_msglog(void)
+{
+	ui_msg_scroll = 0;
+	ui_mode = UI_MSGLOG;
+	present_all();
+}
+
+static int find_context_monster_ridx(void)
+{
+	int cx, cy, has_look, lx, ly;
+	if (!p_ptr || !character_dungeon) return 0;
+	get_map_center(&cx, &cy, &has_look, &lx, &ly);
+	if (has_look && in_bounds2(lx, ly))
+	{
+		cave_type *c = area(lx, ly);
+		if (c->m_idx > 0 && m_list[c->m_idx].ml)
+			return (int)m_list[c->m_idx].r_idx;
+	}
+	if (p_ptr->health_who > 0 && m_list[p_ptr->health_who].ml)
+		return (int)m_list[p_ptr->health_who].r_idx;
+	if (p_ptr->monster_race_idx > 0 && p_ptr->monster_race_idx < z_info->r_max)
+		return (int)p_ptr->monster_race_idx;
+	return 0;
+}
+
+static void open_graphical_mon_info(int r_idx)
+{
+	if (r_idx <= 0) r_idx = find_context_monster_ridx();
+	if (r_idx <= 0 || !z_info || r_idx >= z_info->r_max) return;
+	if (!dvg_loaded) load_dvg_atlas();
+	build_game_tile_maps();
+	ui_mon_ridx = r_idx;
+	ui_mode = UI_MON_INFO;
+	present_all();
+}
+
+/* ------------------------------------------------------------------ */
+/* Hold-Y Visual Quick-Action Wheel Helpers                           */
+/* ------------------------------------------------------------------ */
+
+static int default_cmd_for_tval(byte tv)
+{
+	switch (tv)
+	{
+		case TV_POTION: return 'q';
+		case TV_SCROLL: return 'r';
+		case TV_FOOD:   return 'E';
+		case TV_WAND:   return 'a';
+		case TV_STAFF:  return 'u';
+		case TV_ROD:    return 'z';
+		case TV_FLASK:  return 'F';
+		case TV_SHOT:
+		case TV_ARROW:
+		case TV_BOLT:   return 'f';
+		default:        return 'w';
+	}
+}
+
+static object_type *wheel_find_item(const wheel_slot_t *ws, char *slot_out, int *is_equip_out)
+{
+	int idx = 0, i;
+	object_type *o_ptr;
+	if (slot_out) *slot_out = 0;
+	if (is_equip_out) *is_equip_out = 0;
+	if (!p_ptr || !ws || ws->kind != WHEEL_ITEM || ws->item_kidx <= 0) return NULL;
+
+	if (ws->item_cmd == 'A')
+	{
+		for (i = 0; i < EQUIP_MAX; i++)
+		{
+			if (p_ptr->equipment[i].k_idx == ws->item_kidx)
+			{
+				if (slot_out) *slot_out = (char)I2A(i);
+				if (is_equip_out) *is_equip_out = 1;
+				return &p_ptr->equipment[i];
+			}
+		}
+	}
+	OBJ_ITT_START(p_ptr->inventory, o_ptr)
+	{
+		if (o_ptr->k_idx == ws->item_kidx)
+		{
+			if (slot_out) *slot_out = (char)I2A(idx);
+			return o_ptr;
+		}
+		idx++;
+	}
+	OBJ_ITT_END;
+	return NULL;
+}
+
+static int wheel_find_spell(const wheel_slot_t *ws, char *book_out, char *sp_out, object_type **book_ptr_out)
+{
+	int idx = 0;
+	object_type *o_ptr;
+	if (book_out) *book_out = 0;
+	if (sp_out) *sp_out = 0;
+	if (book_ptr_out) *book_ptr_out = NULL;
+	if (!p_ptr || !ws || ws->kind != WHEEL_SPELL || ws->spell_realm < 1) return 0;
+
+	OBJ_ITT_START(p_ptr->inventory, o_ptr)
+	{
+		int realm = 0;
+		if (p_ptr->spell.r[0].realm == ws->spell_realm && o_ptr->tval == REALM1_BOOK)
+			realm = ws->spell_realm;
+		else if (p_ptr->spell.r[1].realm == ws->spell_realm && o_ptr->tval == REALM2_BOOK)
+			realm = ws->spell_realm;
+
+		if (realm && o_ptr->sval < 4 && (fake_spell_flags[o_ptr->sval] & (1L << ws->spell_idx)))
+		{
+			int sp, pos = 0;
+			for (sp = 0; sp < 32; sp++)
+			{
+				if (!(fake_spell_flags[o_ptr->sval] & (1L << sp))) continue;
+				if (sp == ws->spell_idx)
+				{
+					if (book_out) *book_out = (char)I2A(idx);
+					if (sp_out) *sp_out = (char)I2A(pos);
+					if (book_ptr_out) *book_ptr_out = o_ptr;
+					return spell_okay(sp, TRUE, realm - 1) ? 1 : 0;
+				}
+				pos++;
+			}
+		}
+		idx++;
+	}
+	OBJ_ITT_END;
+	return 0;
+}
+
+static void fire_wheel_slot(int slot_idx)
+{
+	wheel_slot_t *ws;
+	if (slot_idx < 0 || slot_idx >= 4 || !p_ptr) return;
+	ws = &wheel_slots[slot_idx];
+	if (ws->kind == WHEEL_ITEM)
+	{
+		char sch = 0;
+		int is_eq = 0;
+		if (wheel_find_item(ws, &sch, &is_eq) && sch)
+		{
+			push_key(ws->item_cmd ? ws->item_cmd : 'q');
+			if (is_eq && ws->item_cmd != 'A' && ws->item_cmd != 't') push_key('/');
+			push_key(sch);
+		}
+		else
+		{
+			sfx_trigger(SOUND_WARN);
+		}
+	}
+	else if (ws->kind == WHEEL_SPELL)
+	{
+		char bch = 0, spch = 0;
+		if (wheel_find_spell(ws, &bch, &spch, NULL) && bch && spch)
+		{
+			qcast_book = bch;
+			qcast_spell = spch;
+			strncpy(qcast_name, ws->label, sizeof(qcast_name) - 1);
+			qcast_name[sizeof(qcast_name) - 1] = '\0';
+			push_key('m');
+			push_key(bch);
+			push_key(spch);
+		}
+		else
+		{
+			sfx_trigger(SOUND_WARN);
+		}
+	}
+	else
+	{
+		sfx_trigger(SOUND_MISS);
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* DCSS / Caves of Qud-Style BFS Auto-Explore & Map Auto-Travel       */
+/* ------------------------------------------------------------------ */
+
+static void stop_auto_move(void)
+{
+	auto_mode = AUTO_NONE;
+	auto_stuck = 0;
+}
+
+static int auto_grid_has_trap(int gx, int gy)
+{
+	s16b fi = area(gx, gy)->fld_idx;
+	while (fi)
+	{
+		field_type *fl = &fld_list[fi];
+		if ((fl->info & (FIELD_INFO_VIS | FIELD_INFO_MARK)) &&
+		    fl->t_idx >= FT_TRAP_DOOR && fl->t_idx <= FT_TRAP_LOSE_MEMORY)
+			return 1;
+		fi = fl->next_f_idx;
+	}
+	return 0;
+}
+
+static int auto_grid_walkable(int gx, int gy, int allow_shop_target, int tx, int ty)
+{
+	byte feat;
+	if (!in_bounds2(gx, gy)) return 0;
+	feat = parea(gx, gy)->feat;
+	if (feat == FEAT_NONE) return 0;
+	if (allow_shop_target && gx == tx && gy == ty && grid_shop_overlay(gx, gy) >= 0)
+		return 1;
+	if (grid_shop_overlay(gx, gy) >= 0) return 0;
+	if (feat == FEAT_CLOSED) return 1;
+	if (iso_feat_map[feat].kind == ISO_KIND_WALL) return 0;
+	if (feat == FEAT_DEEP_WATER || feat == FEAT_DEEP_LAVA ||
+	    feat == FEAT_SHAL_LAVA || feat == FEAT_RUBBLE || feat == FEAT_TREES)
+		return 0;
+	if (auto_grid_has_trap(gx, gy)) return 0;
+	return 1;
+}
+
+static int auto_grid_is_explore_goal(int gx, int gy)
+{
+	static const int ddx[8] = { -1, 0, 1, -1, 1, -1, 0, 1 };
+	static const int ddy[8] = { -1,-1,-1,  0, 0,  1, 1, 1 };
+	cave_type *c = area(gx, gy);
+	int i;
+
+	if (gx == p_ptr->px && gy == p_ptr->py) return 0;
+	if (parea(gx, gy)->feat == FEAT_CLOSED) return 1;
+	if (c->o_idx > 0 && (o_list[c->o_idx].info & OB_SEEN)) return 1;
+
+	for (i = 0; i < 8; i++)
+	{
+		int nx = gx + ddx[i], ny = gy + ddy[i];
+		if (in_bounds2(nx, ny) && parea(nx, ny)->feat == FEAT_NONE)
+			return 1;
+	}
+	return 0;
+}
+
+static char bfs_compute_next_dir(int mode, int tx, int ty, int *need_open_out)
+{
+	static const int ddx[8] = {  0,  0, -1,  1, -1,  1, -1,  1 };
+	static const int ddy[8] = { -1,  1,  0,  0, -1, -1,  1,  1 };
+	static const char dch[8]= { '8','2','4','6','7','9','1','3' };
+	int ox = p_ptr->px - BFS_WIN / 2;
+	int oy = p_ptr->py - BFS_WIN / 2;
+	int head = 0, tail = 0;
+	int sx = BFS_WIN / 2, sy = BFS_WIN / 2;
+
+	if (need_open_out) *need_open_out = 0;
+	memset(bfs_vis, 0, sizeof(bfs_vis));
+	bfs_vis[sy * BFS_WIN + sx] = 1;
+	bfs_qx[tail] = (short)sx;
+	bfs_qy[tail] = (short)sy;
+	bfs_dir[tail] = 0;
+	tail++;
+
+	while (head < tail)
+	{
+		int cx = (int)bfs_qx[head];
+		int cy = (int)bfs_qy[head];
+		char fdir = (char)bfs_dir[head];
+		int gx = ox + cx, gy = oy + cy;
+		int i;
+		head++;
+
+		if (head > 1)
+		{
+			if (mode == AUTO_TRAVEL && gx == tx && gy == ty)
+			{
+				/* Check if immediate next tile is a closed door */
+				if (need_open_out)
+				{
+					for (i = 0; i < 8; i++)
+					{
+						if (dch[i] == fdir)
+						{
+							int nx = p_ptr->px + ddx[i], ny = p_ptr->py + ddy[i];
+							if (in_bounds2(nx, ny) && parea(nx, ny)->feat == FEAT_CLOSED)
+								*need_open_out = 1;
+							break;
+						}
+					}
+				}
+				return fdir;
+			}
+			if (mode == AUTO_EXPLORE && auto_grid_is_explore_goal(gx, gy))
+			{
+				if (need_open_out)
+				{
+					for (i = 0; i < 8; i++)
+					{
+						if (dch[i] == fdir)
+						{
+							int nx = p_ptr->px + ddx[i], ny = p_ptr->py + ddy[i];
+							if (in_bounds2(nx, ny) && parea(nx, ny)->feat == FEAT_CLOSED)
+								*need_open_out = 1;
+							break;
+						}
+					}
+				}
+				return fdir;
+			}
+		}
+
+		/* Don't walk through closed doors in BFS without stopping to open them */
+		if (head > 1 && parea(gx, gy)->feat == FEAT_CLOSED) continue;
+
+		for (i = 0; i < 8; i++)
+		{
+			int nx = cx + ddx[i];
+			int ny = cy + ddy[i];
+			int ngx, ngy, idx;
+			if (nx < 0 || ny < 0 || nx >= BFS_WIN || ny >= BFS_WIN) continue;
+			idx = ny * BFS_WIN + nx;
+			if (bfs_vis[idx]) continue;
+			ngx = ox + nx;
+			ngy = oy + ny;
+			if (!auto_grid_walkable(ngx, ngy, mode == AUTO_TRAVEL, tx, ty)) continue;
+			bfs_vis[idx] = 1;
+			bfs_qx[tail] = (short)nx;
+			bfs_qy[tail] = (short)ny;
+			bfs_dir[tail] = (byte)(fdir ? fdir : dch[i]);
+			tail++;
+			if (tail >= BFS_SZ) break;
+		}
+	}
+	return 0;
+}
+
+static int auto_danger_present(void)
+{
+	int i;
+	char row0[84];
+
+	if (!is_map_graphical_active() || ui_mode != UI_NONE || !p_ptr->cmd.inkey_flag)
+		return 1;
+	if (p_ptr->chp < auto_start_hp) return 1;
+	if (p_ptr->tim.blind || p_ptr->tim.confused || p_ptr->tim.poisoned ||
+	    p_ptr->tim.stun || p_ptr->tim.cut || p_ptr->food < PY_FOOD_ALERT)
+		return 1;
+
+	extract_row0(row0, sizeof(row0));
+	if (is_yn_prompt(row0) || strstr(row0, "-more-")) return 1;
+
+	/* Stop immediately on any visible hostile monster! */
+	for (i = 1; i < m_max; i++)
+	{
+		if (m_list[i].r_idx && m_list[i].ml && m_list[i].hp > 0)
+			return 1;
+	}
+	return 0;
+}
+
+static void start_auto_explore(void)
+{
+	if (!p_ptr || !character_dungeon) return;
+	ui_mode = UI_NONE;
+	auto_start_hp = (int)p_ptr->chp;
+	auto_prev_x = -1;
+	auto_prev_y = -1;
+	auto_stuck = 0;
+	if (auto_danger_present())
+	{
+		sfx_trigger(SOUND_WARN);
+		present_all();
+		return;
+	}
+	auto_mode = AUTO_EXPLORE;
+	auto_next_tick = SDL_GetTicks();
+	present_all();
+}
+
+static void start_auto_travel(int tx, int ty)
+{
+	if (!p_ptr || !character_dungeon) return;
+	ui_mode = UI_NONE;
+	auto_tx = tx;
+	auto_ty = ty;
+	auto_start_hp = (int)p_ptr->chp;
+	auto_prev_x = -1;
+	auto_prev_y = -1;
+	auto_stuck = 0;
+	if (auto_danger_present() || (tx == p_ptr->px && ty == p_ptr->py))
+	{
+		present_all();
+		return;
+	}
+	auto_mode = AUTO_TRAVEL;
+	auto_next_tick = SDL_GetTicks();
+	present_all();
+}
+
+static void auto_step_tick(void)
+{
+	char dir;
+	int need_open = 0;
+	cave_type *ch;
+
+	if (auto_mode == AUTO_NONE) return;
+	if (auto_danger_present())
+	{
+		stop_auto_move();
+		present_all();
+		return;
+	}
+
+	/* Stop if we just stepped onto loot (in explore) or reached destination (in travel) */
+	ch = area(p_ptr->px, p_ptr->py);
+	if (auto_mode == AUTO_EXPLORE && auto_prev_x >= 0 &&
+	    ch->o_idx > 0 && (o_list[ch->o_idx].info & OB_SEEN))
+	{
+		stop_auto_move();
+		present_all();
+		return;
+	}
+	if (auto_mode == AUTO_TRAVEL && p_ptr->px == auto_tx && p_ptr->py == auto_ty)
+	{
+		stop_auto_move();
+		present_all();
+		return;
+	}
+
+	/* Stuck guard (e.g., locked door or invisible blocker) */
+	if (auto_prev_x == p_ptr->px && auto_prev_y == p_ptr->py)
+	{
+		auto_stuck++;
+		if (auto_stuck >= 2)
+		{
+			stop_auto_move();
+			present_all();
+			return;
+		}
+	}
+	else
+	{
+		auto_stuck = 0;
+	}
+
+	dir = bfs_compute_next_dir(auto_mode, auto_tx, auto_ty, &need_open);
+	if (!dir)
+	{
+		stop_auto_move();
+		present_all();
+		return;
+	}
+
+	auto_prev_x = p_ptr->px;
+	auto_prev_y = p_ptr->py;
+	auto_next_tick = SDL_GetTicks() + 36;
+	if (need_open) push_key('o');
+	push_key(dir);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2446,6 +3178,15 @@ static void render_iso_map(void)
 		fill_rect(0, MAP_Y0, 4, MAP_H, 220, 30, 30, 145);
 		fill_rect(RF_W - 4, MAP_Y0, 4, MAP_H, 220, 30, 30, 145);
 	}
+	else if (p_ptr && p_ptr->mhp > 0 && p_ptr->chp * 100 < p_ptr->mhp * 30)
+	{
+		/* Low-HP (<30%) pulsing danger heartbeat border */
+		Uint8 al = (Uint8)(55 + ((SDL_GetTicks() / 8) % 60));
+		fill_rect(0, MAP_Y0, RF_W, 3, 210, 25, 25, al);
+		fill_rect(0, MAP_Y0 + MAP_H - 3, RF_W, 3, 210, 25, 25, al);
+		fill_rect(0, MAP_Y0, 3, MAP_H, 210, 25, 25, al);
+		fill_rect(RF_W - 3, MAP_Y0, 3, MAP_H, 210, 25, 25, al);
+	}
 
 	SDL_RenderSetClipRect(ren, NULL);
 }
@@ -2648,11 +3389,18 @@ static void render_tk_hud(void)
 		Uint8 br = 165, bg = 155, bb = 95;
 
 		bx = 4;
-		if (mod_l_held) { hud_text_rgb(bx, 38, 120, 230, 255, "[DIAG]", 6); bx += 52; }
-		else if (mod_r_held) { hud_text_rgb(bx, 38, 255, 220, 90, "[RUN]", 5); bx += 44; }
+		if (auto_mode == AUTO_EXPLORE) { hud_text_rgb(bx, 38, 110, 245, 195, "[EXPLORE]", 9); bx += 76; }
+		else if (auto_mode == AUTO_TRAVEL) { hud_text_rgb(bx, 38, 130, 220, 255, "[TRAVEL]", 8); bx += 68; }
+		else if (mod_l_held) { hud_text_rgb(bx, 38, 120, 230, 255, "[DIAG]", 6); bx += 52; }
+		else if (mod_r_held) { hud_text_rgb(bx, 38, 255, 220, 90, "[RUN/R+A:Exp]", 13); bx += 108; }
 
 		if (p_ptr->food < PY_FOOD_WEAK)      { hud_text_rgb(bx, 38, 255, 80, 80, "WEAK", 4); bx += 36; }
 		else if (p_ptr->food < PY_FOOD_ALERT){ hud_text_rgb(bx, 38, 240, 200, 70, "Hngr", 4); bx += 36; }
+		if (p_ptr->equipment[EQUIP_LITE].k_idx &&
+		    p_ptr->equipment[EQUIP_LITE].tval == TV_LITE &&
+		    p_ptr->equipment[EQUIP_LITE].pval > 0 &&
+		    p_ptr->equipment[EQUIP_LITE].pval < 500)
+			{ hud_text_rgb(bx, 38, 255, 165, 55, "Lite!", 5); bx += 44; }
 		if (p_ptr->tim.blind)    { hud_text_rgb(bx, 38, 255, 160, 60, "Blnd", 4); bx += 36; }
 		if (p_ptr->tim.confused) { hud_text_rgb(bx, 38, 255, 160, 60, "Conf", 4); bx += 36; }
 		if (p_ptr->tim.poisoned) { hud_text_rgb(bx, 38, 80, 240, 80, "Pois", 4); bx += 36; }
@@ -3197,7 +3945,7 @@ static void draw_graphical_spellbook(void)
 
 	fill_rect(left + 2, top + ph - ftr_h, pw - 4, 2, 100, 95, 150, 255);
 	hud_text_rgb(left + 8, top + ph - ftr_h + 6, 160, 240, 175,
-	             ui_spell_tab == 0 ? "A:Cast  L/R:Tab  B:Close" : "A:Study  L/R:Tab  B:Close", 36);
+	             ui_spell_tab == 0 ? "A:Cast Y:Wheel L/R:Tab B:Exit" : "A:Study  L/R:Tab  B:Close", 36);
 }
 
 static void draw_graphical_floor_loot(void)
@@ -3247,7 +3995,7 @@ static void draw_graphical_floor_loot(void)
 
 	fill_rect(left + 2, top + ph - ftr_h, pw - 4, 2, 100, 110, 135, 255);
 	hud_text_rgb(left + 8, top + ph - ftr_h + 5, 150, 235, 150,
-	             "A:Get  Y:Get All  X:Info  B:Close", 35);
+	             "A:Get Y:All X:Info R:Del B:Exit", 35);
 }
 
 static void draw_graphical_overmap(void)
@@ -3333,6 +4081,13 @@ static void draw_graphical_overmap(void)
 		}
 	}
 
+	/* Bright Yellow Travel Crosshair at center (omap_pan_x, omap_pan_y) */
+	{
+		int cx = 4 + (omap_pan_x - x0) * cw;
+		int cy = top + (omap_pan_y - y0) * ch;
+		draw_box(cx - 3, cy - 3, cw + 6, ch + 6, 255, 235, 65, 255);
+	}
+
 	/* Legend & controls bar */
 	fill_rect(0, RF_H - bot, RF_W, bot, 14, 18, 30, 255);
 	fill_rect(0, RF_H - bot, RF_W, 2, 155, 140, 90, 255);
@@ -3347,7 +4102,7 @@ static void draw_graphical_overmap(void)
 	fill_rect(218, RF_H - bot + 7, 8, 10, 245, 195, 65, 255);
 	hud_text_rgb(229, RF_H - bot + 4, 210, 220, 235, "Shop", 4);
 
-	hud_text_rgb(8, RF_H - 20, 150, 235, 150, "D-pad:Pan  X:Center  A/B:Close", 38);
+	hud_text_rgb(8, RF_H - 20, 150, 235, 150, "Pad:Pan A:Travel X:Center B:Exit", 38);
 }
 
 static int store_get_list_count(void)
@@ -3566,6 +4321,352 @@ static void draw_graphical_store(void)
 		               ? (is_home ? "A:Take  L/R:Tab  X:Info  B:Exit" : "A:Buy  L/R:Tab  X:Info  B:Exit")
 		               : (is_home ? "A:Stash L/R:Tab  X:Info  B:Exit" : "A:Sell L/R:Tab  X:Info  B:Exit"),
 		             36);
+}
+
+/* ------------------------------------------------------------------ */
+/* Visual Hold-Y Quick-Action Wheel, Monster Lore, MsgLog & Title     */
+/* ------------------------------------------------------------------ */
+
+static void draw_quick_wheel(void)
+{
+	/* 4 compass cards: 0=Up, 1=Right, 2=Down, 3=Left */
+	static const char *dirs[4] = { "UP", "RIGHT", "DOWN", "LEFT" };
+	int cx = RF_W / 2;
+	int cy = MAP_Y0 + MAP_H / 2;
+	int cw = 114, ch = 64;
+	int px[4], py[4];
+	int i;
+
+	px[0] = cx - cw / 2;       py[0] = cy - ch - 44;  /* Up */
+	px[1] = RF_W - cw - 8;     py[1] = cy - ch / 2;   /* Right */
+	px[2] = cx - cw / 2;       py[2] = cy + 44;       /* Down */
+	px[3] = 8;                 py[3] = cy - ch / 2;   /* Left */
+
+	fill_rect(0, MAP_Y0, RF_W, MAP_H, 4, 6, 14, 155);
+
+	/* Center Hub */
+	fill_rect(cx - 38, cy - 28, 76, 56, 22, 28, 48, 246);
+	draw_box(cx - 38, cy - 28, 76, 56, 235, 200, 95, 255);
+	hud_text_rgb(cx - 28, cy - 20, 250, 225, 125, "Y-WHEEL", 7);
+	hud_text_rgb(cx - 32, cy - 2,  185, 210, 240, "Pad:Fire", 8);
+	hud_text_rgb(cx - 28, cy + 12, 145, 225, 165, "Tap:Inv", 7);
+
+	for (i = 0; i < 4; i++)
+	{
+		wheel_slot_t *ws = &wheel_slots[i];
+		int x = px[i], y = py[i];
+		int avail = 0;
+		dvg_tile_t dt;
+		char meta[20];
+		dt.valid = 0;
+		meta[0] = '\0';
+
+		fill_rect(x, y, cw, ch, 16, 22, 38, 246);
+		draw_box(x, y, cw, ch, ws->kind ? 195 : 95, ws->kind ? 175 : 105, ws->kind ? 105 : 125, 255);
+		hud_text_rgb(x + 6, y + 4, 245, 215, 115, dirs[i], 6);
+
+		if (ws->kind == WHEEL_ITEM)
+		{
+			object_type *o = wheel_find_item(ws, NULL, NULL);
+			if (o)
+			{
+				avail = 1;
+				dt = get_obj_tile(o);
+				sprintf(meta, "x%d", (int)o->number);
+			}
+			else
+			{
+				strcpy(meta, "Out");
+			}
+		}
+		else if (ws->kind == WHEEL_SPELL)
+		{
+			object_type *bk = NULL;
+			if (wheel_find_spell(ws, NULL, NULL, &bk) && bk)
+			{
+				int mp = spell_mana(ws->spell_idx, ws->spell_realm - 1);
+				avail = (mp <= p_ptr->csp) ? 1 : 0;
+				dt = get_obj_tile(bk);
+				sprintf(meta, "%dMP", mp);
+			}
+			else
+			{
+				strcpy(meta, "NoBk");
+			}
+		}
+
+		if (ws->kind == WHEEL_EMPTY)
+		{
+			hud_text_rgb(x + 10, y + 26, 120, 130, 155, "(Empty)", 12);
+			hud_text_rgb(x + 6,  y + 44, 100, 110, 135, "Bind in Y/Spl", 13);
+		}
+		else
+		{
+			if (dvg_loaded && dt.valid)
+				blit_dvg_tile(dt.row, dt.col, x + 6, y + 22, 16, 32,
+				              avail ? 255 : 110, avail ? 255 : 110, avail ? 255 : 120);
+			hud_text_rgb(x + 26, y + 22, avail ? 245 : 140, avail ? 245 : 140, avail ? 255 : 155,
+			             ws->label, 10);
+			if (strlen(ws->label) > 10)
+				hud_text_rgb(x + 26, y + 38, avail ? 215 : 125, avail ? 225 : 125, avail ? 240 : 140,
+				             ws->label + 10, 10);
+			if (meta[0])
+				hud_text_rgb(x + cw - (int)strlen(meta) * hud_cw - 5, y + 4,
+				             avail ? 135 : 235, avail ? 235 : 90, avail ? 175 : 90, meta, 6);
+		}
+	}
+}
+
+static void draw_bind_wheel(void)
+{
+	int left = 18, top = 110, pw = RF_W - 36, ph = 240;
+	static const char *dnames[4] = { "UP   ", "RIGHT", "DOWN ", "LEFT " };
+	int i;
+	char buf[48];
+
+	fill_rect(0, 0, RF_W, RF_H, 0, 0, 0, 165);
+	fill_rect(left, top, pw, ph, 14, 18, 32, 252);
+	draw_box(left, top, pw, ph, 235, 200, 95, 255);
+
+	hud_text_rgb(left + 12, top + 10, 250, 225, 120, "BIND TO Y-WHEEL SLOT", 30);
+	sprintf(buf, "Action: %.22s", wheel_pending_bind.label);
+	hud_text_rgb(left + 12, top + 32, 165, 225, 255, buf, 32);
+	fill_rect(left + 6, top + 54, pw - 12, 2, 105, 115, 145, 255);
+
+	for (i = 0; i < 4; i++)
+	{
+		sprintf(buf, "%s : %.20s", dnames[i],
+		        wheel_slots[i].kind ? wheel_slots[i].label : "(Empty)");
+		hud_text_rgb(left + 14, top + 66 + i * 28, 230, 235, 245, buf, 32);
+	}
+
+	fill_rect(left + 6, top + ph - 52, pw - 12, 2, 105, 115, 145, 255);
+	hud_text_rgb(left + 12, top + ph - 44, 150, 240, 160, "Press D-pad U/R/D/L to bind", 32);
+	hud_text_rgb(left + 12, top + ph - 24, 215, 180, 145, "X:Clear All   B:Cancel", 32);
+}
+
+static void draw_graphical_mon_info(void)
+{
+	monster_race *r_ptr;
+	int left = 8, top = 16, pw = RF_W - 16, ph = RF_H - 32;
+	int is_uniq, spd_diff, y, i, bx;
+	char buf[80], traits[96];
+	const char *mname;
+
+	if (ui_mon_ridx <= 0 || !z_info || ui_mon_ridx >= z_info->r_max) return;
+	r_ptr = &r_info[ui_mon_ridx];
+	mname = r_name + r_ptr->name;
+	is_uniq = (r_ptr->flags[0] & RF0_UNIQUE) ? 1 : 0;
+
+	fill_rect(0, 0, RF_W, RF_H, 0, 0, 0, 150);
+	fill_rect(left, top, pw, ph, 14, 18, 30, 250);
+	draw_box(left, top, pw, ph, is_uniq ? 245 : 185, is_uniq ? 200 : 165, is_uniq ? 70 : 105, 255);
+
+	/* Big Monster Portrait */
+	fill_rect(left + 10, top + 10, 36, 68, 24, 30, 46, 255);
+	draw_box(left + 10, top + 10, 36, 68, is_uniq ? 245 : 135, is_uniq ? 205 : 145, is_uniq ? 80 : 170, 255);
+	if (dvg_loaded && mon_tiles && ui_mon_ridx < mon_tiles_n && mon_tiles[ui_mon_ridx].valid)
+		blit_dvg_tile(mon_tiles[ui_mon_ridx].row, mon_tiles[ui_mon_ridx].col,
+		              left + 12, top + 12, 32, 64, 255, 255, 255);
+
+	hud_text_rgb(left + 54, top + 12, is_uniq ? 255 : 245, is_uniq ? 220 : 235, is_uniq ? 95 : 225,
+	             mname, 28);
+	sprintf(buf, "Depth: %d'   XP: %ld", (int)r_ptr->level * 50, (long)r_ptr->mexp);
+	hud_text_rgb(left + 54, top + 34, 185, 210, 240, buf, 28);
+	sprintf(buf, "Kills: %d   Deaths: %d", (int)r_ptr->r_tkills, (int)r_ptr->r_deaths);
+	hud_text_rgb(left + 54, top + 54, 175, 225, 175, buf, 28);
+
+	fill_rect(left + 4, top + 86, pw - 8, 2, 100, 110, 135, 255);
+	y = top + 96;
+
+	/* Combat stats & Speed comparison vs Player */
+	spd_diff = (int)r_ptr->speed - (int)p_ptr->pspeed;
+	sprintf(buf, "HP Dice: %dd%d   AC: %d", (int)r_ptr->hdice, (int)r_ptr->hside, (int)r_ptr->ac);
+	hud_text_rgb(left + 12, y, 240, 235, 215, buf, 34); y += 22;
+
+	if (spd_diff > 0)
+		sprintf(buf, "Speed: %+d (FASTER by %+d!)", (int)r_ptr->speed - 110, spd_diff);
+	else if (spd_diff < 0)
+		sprintf(buf, "Speed: %+d (Slower by %d)", (int)r_ptr->speed - 110, -spd_diff);
+	else
+		sprintf(buf, "Speed: %+d (Same as you)", (int)r_ptr->speed - 110);
+	hud_text_rgb(left + 12, y,
+	             spd_diff > 0 ? 255 : (spd_diff < 0 ? 130 : 220),
+	             spd_diff > 0 ? 110 : (spd_diff < 0 ? 240 : 225),
+	             spd_diff > 0 ? 100 : (spd_diff < 0 ? 140 : 235), buf, 34);
+	y += 26;
+
+	/* Trait & Resistance Badges */
+	traits[0] = '\0';
+	if (is_uniq) strcat(traits, "UNIQUE ");
+	if (r_ptr->flags[2] & RF2_EVIL)    strcat(traits, "EVIL ");
+	if (r_ptr->flags[2] & RF2_UNDEAD)  strcat(traits, "UNDEAD ");
+	if (r_ptr->flags[2] & RF2_DEMON)   strcat(traits, "DEMON ");
+	if (r_ptr->flags[2] & RF2_DRAGON)  strcat(traits, "DRAGON ");
+	if (r_ptr->flags[2] & RF2_ANIMAL)  strcat(traits, "ANIMAL ");
+	if (traits[0])
+	{
+		hud_text_rgb(left + 12, y, 250, 210, 115, traits, 34);
+		y += 22;
+	}
+
+	bx = left + 12;
+	if (r_ptr->flags[2] & RF2_IM_FIRE) { hud_text_rgb(bx, y, 255, 115, 70,  "R-Fir", 5); bx += 46; }
+	if (r_ptr->flags[2] & RF2_IM_COLD) { hud_text_rgb(bx, y, 115, 215, 255, "R-Cld", 5); bx += 46; }
+	if (r_ptr->flags[2] & RF2_IM_ACID) { hud_text_rgb(bx, y, 130, 240, 120, "R-Acd", 5); bx += 46; }
+	if (r_ptr->flags[2] & RF2_IM_ELEC) { hud_text_rgb(bx, y, 245, 235, 100, "R-Elc", 5); bx += 46; }
+	if (r_ptr->flags[2] & RF2_IM_POIS) { hud_text_rgb(bx, y, 150, 230, 110, "R-Poi", 5); bx += 46; }
+	if (bx > left + 12) y += 22;
+
+	if (r_ptr->flags[3] & (RF3_BR_FIRE | RF3_BR_COLD | RF3_BR_ACID | RF3_BR_ELEC |
+	                       RF3_BR_POIS | RF3_BR_CHAO | RF3_BR_DARK | RF3_BR_NETH))
+	{
+		hud_text_rgb(left + 12, y, 255, 130, 95, "WARNING: Breath Weapon!", 34);
+		y += 22;
+	}
+	if (r_ptr->freq_spell > 0)
+	{
+		sprintf(buf, "Magic Frequency: 1 in %d turns", (int)(100 / (r_ptr->freq_spell > 0 ? r_ptr->freq_spell : 1)));
+		hud_text_rgb(left + 12, y, 195, 165, 255, buf, 34);
+		y += 22;
+	}
+
+	/* Melee Attacks */
+	fill_rect(left + 4, y + 2, pw - 8, 2, 90, 100, 125, 255);
+	y += 10;
+	hud_text_rgb(left + 12, y, 240, 215, 130, "Melee Attacks:", 32); y += 20;
+	for (i = 0; i < 4; i++)
+	{
+		if (!r_ptr->blow[i].method) continue;
+		if (r_ptr->blow[i].d_dice && r_ptr->blow[i].d_side)
+			sprintf(buf, "  Attack %d: %dd%d dmg", i + 1,
+			        (int)r_ptr->blow[i].d_dice, (int)r_ptr->blow[i].d_side);
+		else
+			sprintf(buf, "  Attack %d: Special effect", i + 1);
+		hud_text_rgb(left + 12, y, 225, 225, 235, buf, 34);
+		y += 18;
+	}
+
+	fill_rect(left + 4, top + ph - 26, pw - 8, 2, 100, 110, 135, 255);
+	hud_text_rgb(left + 12, top + ph - 21, 150, 235, 150, "Press A / B to return", 34);
+}
+
+static void draw_graphical_msglog(void)
+{
+	int left = 6, top = 12, pw = RF_W - 12, ph = RF_H - 24;
+	int row_h = 20;
+	int list_y = top + 34;
+	int ftr_h = 26;
+	int max_vis = (ph - 34 - ftr_h) / row_h;
+	int i;
+
+	fill_rect(0, 0, RF_W, RF_H, 0, 0, 0, 145);
+	fill_rect(left, top, pw, ph, 14, 18, 30, 248);
+	draw_box(left, top, pw, ph, 175, 160, 105, 255);
+
+	hud_text_rgb(left + 10, top + 8, 250, 230, 135, "MESSAGE & COMBAT LOG", 34);
+	fill_rect(left + 2, top + 30, pw - 4, 2, 100, 110, 135, 255);
+
+	for (i = 0; i < max_vis; i++)
+	{
+		cptr msg = message_str((s16b)(ui_msg_scroll + i));
+		Uint8 r = 210, g = 218, b = 232;
+		int ry = list_y + i * row_h;
+		if (!msg || !msg[0]) break;
+
+		if (strstr(msg, "hits you") || strstr(msg, "bites") || strstr(msg, "claws") ||
+		    strstr(msg, "Low hitpoint") || strstr(msg, "die") || strstr(msg, "poison"))
+			{ r = 255; g = 115; b = 105; }
+		else if (strstr(msg, "kill") || strstr(msg, "destroy") || strstr(msg, "level") ||
+		         strstr(msg, "heal") || strstr(msg, "better"))
+			{ r = 135; g = 240; b = 145; }
+		else if (strstr(msg, "gold") || strstr(msg, "find") || strstr(msg, "have "))
+			{ r = 245; g = 225; b = 115; }
+		else if (strstr(msg, "cast") || strstr(msg, "spell") || strstr(msg, "scroll"))
+			{ r = 145; g = 210; b = 255; }
+
+		hud_text_rgb(left + 8, ry, r, g, b, msg, 36);
+	}
+
+	fill_rect(left + 2, top + ph - ftr_h, pw - 4, 2, 100, 110, 135, 255);
+	hud_text_rgb(left + 8, top + ph - ftr_h + 5, 150, 235, 150,
+	             "U/D:Scroll   A/B:Close", 35);
+}
+
+static int is_title_screen_active(void)
+{
+	int r;
+	if (character_generated || character_dungeon || title_show_credits || !fb_char)
+		return 0;
+	for (r = 0; r < term_rows && r < 10; r++)
+	{
+		char line[84];
+		int c, n = (term_cols < 80) ? term_cols : 80;
+		for (c = 0; c < n; c++) line[c] = fb_char[r * term_cols + c];
+		line[n] = '\0';
+		if (strstr(line, "Zangband") || strstr(line, "ZAngband"))
+			return 1;
+	}
+	return 0;
+}
+
+static void draw_graphical_title(void)
+{
+	int left = 10, top = 14, pw = RF_W - 20, ph = RF_H - 28;
+	int has_save = 0;
+	long save_kb = 0;
+	char buf[64];
+
+	if (!dvg_loaded) load_dvg_atlas();
+
+	if (savefile[0])
+	{
+		FILE *fp = fopen(savefile, "rb");
+		if (fp)
+		{
+			long sz;
+			fseek(fp, 0, SEEK_END);
+			sz = ftell(fp);
+			fclose(fp);
+			if (sz > 0) { has_save = 1; save_kb = (sz + 1023) / 1024; }
+		}
+	}
+
+	fill_rect(0, 0, RF_W, RF_H, 10, 12, 22, 255);
+	fill_rect(left, top, pw, ph, 16, 20, 36, 255);
+	draw_box(left, top, pw, ph, 220, 185, 95, 255);
+	draw_box(left + 4, top + 4, pw - 8, ph - 8, 125, 105, 60, 255);
+
+	/* Warm crest behind Ancient Red Dragon */
+	fill_rect(RF_W / 2 - 38, top + 28, 76, 124, 34, 24, 38, 255);
+	draw_box(RF_W / 2 - 38, top + 28, 76, 124, 215, 175, 85, 255);
+	if (dvg_loaded)
+		blit_dvg_tile(0x0C, 0x1D, RF_W / 2 - 28, top + 34, 56, 112, 255, 255, 255);
+
+	hud_text_rgb(RF_W / 2 - 76, top + 168, 255, 224, 102, "Z A N G B A N D  +", 20);
+	hud_text_rgb(RF_W / 2 - 116, top + 194, 175, 205, 240, "Beta  -  SDL2 + Vivante GC200", 30);
+	hud_text_rgb(RF_W / 2 - 80, top + 214, 140, 165, 205, "RetroFW 2.3+ Edition", 22);
+
+	fill_rect(left + 16, top + 244, pw - 32, 2, 120, 115, 85, 255);
+
+	/* Primary Launch Button Card */
+	fill_rect(left + 20, top + 264, pw - 40, 62, 34, 62, 115, 255);
+	draw_box(left + 20, top + 264, pw - 40, 62, 240, 210, 110, 255);
+	if (has_save)
+	{
+		hud_text_rgb(left + 36, top + 274, 255, 250, 210, "A : Continue Saved Hero", 28);
+		sprintf(buf, "Save Ready (%ld KB)", save_kb);
+		hud_text_rgb(left + 58, top + 298, 150, 240, 165, buf, 26);
+	}
+	else
+	{
+		hud_text_rgb(left + 36, top + 274, 255, 250, 210, "A : Begin New Adventure", 28);
+		hud_text_rgb(left + 54, top + 298, 175, 215, 250, "Create a new character", 26);
+	}
+
+	hud_text_rgb(left + 24, top + 348, 195, 205, 225, "Hold L+Pad:Diag   Hold R+Pad:Run", 34);
+	hud_text_rgb(left + 24, top + 368, 195, 205, 225, "Hold Y+Pad:Wheel  R+A:AutoExplore", 34);
+	hud_text_rgb(left + 24, top + 398, 150, 230, 165, "X:Credits   Start:System Menu", 34);
 }
 
 /* ------------------------------------------------------------------ */
@@ -3856,14 +4957,20 @@ static void present_all(void)
 
 		render_minimap();
 		render_tk_hud();
+		if (mod_y_held && ui_mode == UI_NONE)
+			draw_quick_wheel();
 	}
 	else if (rf_view_mode != VIEW_ASCII && character_generated &&
 	         p_ptr && p_ptr->state.playing && !character_icky)
 	{
-		/* Seamless ZAngbandTK level-transition screen (stairs up/down) -- zero ASCII flash! */
+		/* Seamless ZAngband+ level-transition screen (stairs up/down) -- zero ASCII flash! */
 		if (!dvg_loaded) load_dvg_atlas();
 		render_level_transition();
 		render_tk_hud();
+	}
+	else if (rf_view_mode != VIEW_ASCII && is_title_screen_active())
+	{
+		draw_graphical_title();
 	}
 	else
 	{
@@ -3913,6 +5020,12 @@ static void present_all(void)
 		draw_graphical_floor_loot();
 	else if (ui_mode == UI_OVERMAP)
 		draw_graphical_overmap();
+	else if (ui_mode == UI_BIND_WHEEL)
+		draw_bind_wheel();
+	else if (ui_mode == UI_MON_INFO)
+		draw_graphical_mon_info();
+	else if (ui_mode == UI_MSGLOG)
+		draw_graphical_msglog();
 	else if (ui_mode == UI_CHARSHEET)
 		draw_graphical_charsheet();
 	else if (ui_mode == UI_ACTION)
@@ -3990,7 +5103,11 @@ static void run_cmd(const cmd_item_t *c)
 	if (c->ch == ACT_MINIMAP) { rf_minimap = !rf_minimap; rf_save_prefs(); present_all(); return; }
 	if (c->ch == ACT_ISOPAD)  { rf_isopad = !rf_isopad;   rf_save_prefs(); present_all(); return; }
 	if (c->ch == ACT_SCALE)   { cycle_scale(+1);     present_all(); return; }
+	if (c->ch == ACT_SFX)     { rf_sfx = !rf_sfx; if (rf_sfx) { sfx_init(); sfx_trigger(SOUND_BUY); } rf_save_prefs(); present_all(); return; }
 	if (c->ch == ACT_HELP)    { ui_mode = UI_HELP;   present_all(); return; }
+	if (c->ch == ACT_AUTOEXP) { start_auto_explore(); return; }
+	if (c->ch == ACT_MSGLOG)  { open_graphical_msglog(); return; }
+	if (c->ch == ACT_MONINFO) { open_graphical_mon_info(0); return; }
 	if (c->ch == ACT_INVEN)   { open_graphical_inventory(0); return; }
 	if (c->ch == ACT_EQUIP)   { open_graphical_inventory(1); return; }
 	if (c->ch == ACT_CHAR)
@@ -4133,6 +5250,21 @@ static void handle_key_up(SDL_Keysym ks)
 		present_all();
 		return;
 	}
+	/* Y release: if not used as Quick-Wheel modifier, open Graphical Inventory! */
+	if (k == SDLK_LSHIFT)
+	{
+		if (mod_y_held)
+		{
+			int was_used = mod_y_used;
+			mod_y_held = 0;
+			mod_y_used = 0;
+			if (!was_used && is_map_graphical_active() && p_ptr->cmd.inkey_flag)
+				open_graphical_inventory(0);
+			else
+				present_all();
+		}
+		return;
+	}
 }
 
 static void handle_key(SDL_Keysym ks, int is_repeat)
@@ -4141,6 +5273,55 @@ static void handle_key(SDL_Keysym ks, int is_repeat)
 	static Uint32 last_tog = 0;
 	Uint32 now = SDL_GetTicks();
 	int debounced = (now - last_tog >= 180);
+
+	/* Any key immediately cancels active Auto-Explore / Map Auto-Travel! */
+	if (auto_mode != AUTO_NONE)
+	{
+		stop_auto_move();
+		present_all();
+		return;
+	}
+
+	/* Hold-Y Visual Quick-Action Wheel D-pad fire */
+	if (mod_y_held && ui_mode == UI_NONE &&
+	    (k == SDLK_UP || k == SDLK_RIGHT || k == SDLK_DOWN || k == SDLK_LEFT))
+	{
+		int slot = (k == SDLK_UP) ? 0 : (k == SDLK_RIGHT) ? 1 : (k == SDLK_DOWN) ? 2 : 3;
+		if (!is_repeat)
+		{
+			mod_y_used = 1;
+			mod_y_held = 0;
+			present_all();
+			fire_wheel_slot(slot);
+		}
+		return;
+	}
+
+	/* Graphical Title Screen Controls (A=Continue/Start, X=Credits, Start=System) */
+	if (ui_mode == UI_NONE && rf_view_mode != VIEW_ASCII && is_title_screen_active())
+	{
+		if (!is_repeat && k == SDLK_LCTRL)
+		{
+			sfx_trigger(SOUND_BUY);
+			push_key(' ');
+			return;
+		}
+		if (!is_repeat && k == SDLK_SPACE)
+		{
+			title_show_credits = 1;
+			present_all();
+			return;
+		}
+		if (!is_repeat && k == SDLK_RETURN && debounced)
+		{
+			last_tog = now;
+			ui_mode = UI_SYS;
+			list_sel = 0;
+			present_all();
+			return;
+		}
+		return;
+	}
 
 	/* L press: arm diagonal modifier (toggles OSK on tap release) */
 	if (k == SDLK_TAB)
@@ -4177,6 +5358,73 @@ static void handle_key(SDL_Keysym ks, int is_repeat)
 		return;
 	}
 
+	/* ---- Bind Y-Wheel Slot Picker ---- */
+	if (ui_mode == UI_BIND_WHEEL)
+	{
+		int slot = -1;
+		if (k == SDLK_UP)    slot = 0;
+		if (k == SDLK_RIGHT) slot = 1;
+		if (k == SDLK_DOWN)  slot = 2;
+		if (k == SDLK_LEFT)  slot = 3;
+		if (slot >= 0)
+		{
+			wheel_slots[slot] = wheel_pending_bind;
+			rf_save_prefs();
+			sfx_trigger(SOUND_STUDY);
+			ui_mode = wheel_bind_return;
+			present_all();
+			return;
+		}
+		if (!is_repeat && k == SDLK_SPACE)
+		{
+			memset(wheel_slots, 0, sizeof(wheel_slots));
+			rf_save_prefs();
+			present_all();
+			return;
+		}
+		if (!is_repeat && (k == SDLK_LALT || k == SDLK_ESCAPE))
+		{
+			ui_mode = wheel_bind_return;
+			present_all();
+		}
+		return;
+	}
+
+	/* ---- Graphical Monster Lore Card ---- */
+	if (ui_mode == UI_MON_INFO)
+	{
+		if (!is_repeat && (k == SDLK_LCTRL || k == SDLK_LALT ||
+		                   k == SDLK_ESCAPE || k == SDLK_SPACE || k == SDLK_LSHIFT))
+		{
+			ui_mode = UI_NONE;
+			present_all();
+		}
+		return;
+	}
+
+	/* ---- Graphical Message Log ---- */
+	if (ui_mode == UI_MSGLOG)
+	{
+		if (k == SDLK_UP && ui_msg_scroll > 0)
+		{
+			ui_msg_scroll--;
+			present_all();
+			return;
+		}
+		if (k == SDLK_DOWN && ui_msg_scroll < 40)
+		{
+			ui_msg_scroll++;
+			present_all();
+			return;
+		}
+		if (!is_repeat && (k == SDLK_LCTRL || k == SDLK_LALT || k == SDLK_ESCAPE))
+		{
+			ui_mode = UI_NONE;
+			present_all();
+		}
+		return;
+	}
+
 	/* ---- Graphical Store Item Info Card ---- */
 	if (ui_mode == UI_STORE_INFO)
 	{
@@ -4209,6 +5457,19 @@ static void handle_key(SDL_Keysym ks, int is_repeat)
 			ui_spell_tab = !ui_spell_tab;
 			ui_spell_sel = 0;
 			rebuild_ui_spells();
+			present_all();
+			return;
+		}
+		if (!is_repeat && k == SDLK_LSHIFT && ui_spell_n > 0 && ui_spell_tab == 0)
+		{
+			ui_spell_t *sp = &ui_spells[ui_spell_sel];
+			memset(&wheel_pending_bind, 0, sizeof(wheel_pending_bind));
+			wheel_pending_bind.kind = WHEEL_SPELL;
+			wheel_pending_bind.spell_realm = sp->realm;
+			wheel_pending_bind.spell_idx = sp->spell_idx;
+			strncpy(wheel_pending_bind.label, sp->name, sizeof(wheel_pending_bind.label) - 1);
+			wheel_bind_return = UI_SPELL;
+			ui_mode = UI_BIND_WHEEL;
 			present_all();
 			return;
 		}
@@ -4307,6 +5568,30 @@ static void handle_key(SDL_Keysym ks, int is_repeat)
 			}
 			return;
 		}
+		if (!is_repeat && k == SDLK_BACKSPACE && ui_floor_n > 0)
+		{
+			/* R = Destroy selected floor item */
+			int sel = ui_floor_sel;
+			int i;
+			ui_mode = UI_NONE;
+			present_all();
+			push_key(always_pickup ? ',' : 'g');
+			if (easy_floor)
+			{
+				push_key((char)I2A(sel));
+				if (carry_query_flag) push_key('k');
+			}
+			else if (carry_query_flag)
+			{
+				for (i = 0; i < ui_floor_n; i++)
+				{
+					object_type *o = ui_floor_list[i].o_ptr;
+					if (o && o->tval != TV_GOLD && !auto_pickup_okay(o) && inven_carry_okay(o))
+						push_key(i == sel ? 'k' : 'n');
+				}
+			}
+			return;
+		}
 		if (!is_repeat && (k == SDLK_LALT || k == SDLK_ESCAPE))
 		{
 			ui_mode = UI_NONE;
@@ -4330,8 +5615,13 @@ static void handle_key(SDL_Keysym ks, int is_repeat)
 			present_all();
 			return;
 		}
-		if (!is_repeat && (k == SDLK_LCTRL || k == SDLK_LALT ||
-		                   k == SDLK_ESCAPE || k == SDLK_RETURN))
+		if (!is_repeat && k == SDLK_LCTRL)
+		{
+			/* A on Overhead Map -> BFS Auto-Travel to crosshair! */
+			start_auto_travel(omap_pan_x, omap_pan_y);
+			return;
+		}
+		if (!is_repeat && (k == SDLK_LALT || k == SDLK_ESCAPE || k == SDLK_RETURN))
 		{
 			ui_mode = UI_NONE;
 			present_all();
@@ -4375,6 +5665,20 @@ static void handle_key(SDL_Keysym ks, int is_repeat)
 			{
 				ui_info_from_floor = 0;
 				ui_mode = UI_ITEM_INFO;
+				present_all();
+				return;
+			}
+			if (act.cmd_ch == -2)
+			{
+				char short_name[48];
+				memset(&wheel_pending_bind, 0, sizeof(wheel_pending_bind));
+				wheel_pending_bind.kind = WHEEL_ITEM;
+				wheel_pending_bind.item_cmd = (it.equip_slot >= 0) ? 'A' : default_cmd_for_tval(it.o_ptr->tval);
+				wheel_pending_bind.item_kidx = (int)it.o_ptr->k_idx;
+				object_desc(short_name, it.o_ptr, FALSE, 0, sizeof(short_name));
+				strncpy(wheel_pending_bind.label, short_name, sizeof(wheel_pending_bind.label) - 1);
+				wheel_bind_return = UI_INVEN;
+				ui_mode = UI_BIND_WHEEL;
 				present_all();
 				return;
 			}
@@ -4527,6 +5831,7 @@ static void handle_key(SDL_Keysym ks, int is_repeat)
 			if (list[list_sel].ch == ACT_MINIMAP) { rf_minimap = !rf_minimap; rf_save_prefs(); present_all(); return; }
 			if (list[list_sel].ch == ACT_ISOPAD)  { rf_isopad = !rf_isopad;   rf_save_prefs(); present_all(); return; }
 			if (list[list_sel].ch == ACT_SCALE)   { cycle_scale(dir);     present_all(); return; }
+			if (list[list_sel].ch == ACT_SFX)     { rf_sfx = !rf_sfx; if (rf_sfx) { sfx_init(); sfx_trigger(SOUND_BUY); } rf_save_prefs(); present_all(); return; }
 		}
 		if (ui_mode == UI_CMD && k == SDLK_LEFT)
 		{
@@ -4701,10 +6006,16 @@ static void handle_key(SDL_Keysym ks, int is_repeat)
 		return;
 	}
 
-	/* A button: Smart Context Action in dungeon, smart Confirm/Yes/-more- on prompts */
+	/* A button: Hold R+A = Auto-Explore; otherwise Smart Context Action / Confirm */
 	if (k == SDLK_LCTRL)
 	{
 		if (is_repeat) return;
+		if (mod_r_held && is_map_graphical_active() && p_ptr->cmd.inkey_flag)
+		{
+			mod_r_used = 1;
+			start_auto_explore();
+			return;
+		}
 		if (is_map_graphical_active() && p_ptr->cmd.inkey_flag)
 		{
 			smart_act_t sa;
@@ -4712,6 +6023,13 @@ static void handle_key(SDL_Keysym ks, int is_repeat)
 			if (sa.key1 == -1)
 			{
 				open_graphical_floor();
+				return;
+			}
+			if (sa.key1 == -2 && qcast_book && qcast_spell)
+			{
+				push_key('m');
+				push_key(qcast_book);
+				push_key(qcast_spell);
 				return;
 			}
 			if (sa.key1) push_key(sa.key1);
@@ -4754,13 +6072,25 @@ static void handle_key(SDL_Keysym ks, int is_repeat)
 		return;
 	}
 
-	/* Y button: Native Graphical Inventory/Equipment in dungeon (zero ASCII flash!) */
+	/* Y button: Hold Y = Visual 4-Slot Quick Wheel, Tap Y = Graphical Inventory;
+	 * In Look mode over a monster -> opens Graphical Monster Lore Card! */
 	if (k == SDLK_LSHIFT)
 	{
 		if (is_repeat) return;
+		if (is_map_graphical_active() && !p_ptr->cmd.inkey_flag)
+		{
+			int r_idx = find_context_monster_ridx();
+			if (r_idx > 0)
+			{
+				open_graphical_mon_info(r_idx);
+				return;
+			}
+		}
 		if (is_map_graphical_active() && p_ptr->cmd.inkey_flag)
 		{
-			open_graphical_inventory(0);
+			mod_y_held = 1;
+			mod_y_used = 0;
+			present_all();
 			return;
 		}
 		push_key('i');
@@ -4793,6 +6123,27 @@ static errr Term_xtra_sdl_event(int wait)
 	SDL_Event ev;
 	if (wait)
 	{
+		if (auto_mode != AUTO_NONE)
+		{
+			while (auto_mode != AUTO_NONE)
+			{
+				if (SDL_PollEvent(&ev))
+				{
+					if (ev.type == SDL_QUIT) quit(NULL);
+					else if (ev.type == SDL_KEYDOWN)
+						handle_key(ev.key.keysym, ev.key.repeat ? 1 : 0);
+					else if (ev.type == SDL_KEYUP)
+						handle_key_up(ev.key.keysym);
+					return 0;
+				}
+				if (SDL_GetTicks() >= auto_next_tick)
+				{
+					auto_step_tick();
+					return 0;
+				}
+				SDL_Delay(10);
+			}
+		}
 		if (!SDL_WaitEvent(&ev)) return 1;
 	}
 	else
@@ -4814,7 +6165,13 @@ static errr Term_xtra_sdl(int n, int v)
 	{
 		case TERM_XTRA_NOISE:
 			return 0;
+		case TERM_XTRA_SOUND:
+			sfx_trigger(v);
+			return 0;
 		case TERM_XTRA_FRESH:
+			if (map_writes_this_frame > 12)
+				proj_fx_count = 0;
+			map_writes_this_frame = 0;
 			present_all();
 			return 0;
 		case TERM_XTRA_SHAPE:
@@ -4824,6 +6181,7 @@ static errr Term_xtra_sdl(int n, int v)
 		case TERM_XTRA_EVENT:
 			return Term_xtra_sdl_event(v);
 		case TERM_XTRA_FLUSH:
+			stop_auto_move();
 			while (!Term_xtra_sdl_event(FALSE)) ;
 			return 0;
 		case TERM_XTRA_DELAY:
@@ -4878,21 +6236,34 @@ static errr Term_text_sdl(int x, int y, int n, byte a, cptr s)
 		fb_attr[idx] = a;
 		fb_char[idx] = s[i];
 	}
-	if (n == 1 && character_dungeon && !character_icky && p_ptr &&
+	if (character_dungeon && !character_icky && p_ptr &&
 	    x >= COL_MAP && y >= ROW_MAP && y < term_rows - 1)
 	{
-		char pc = s[0];
-		if (pc == '*' || pc == '|' || pc == '-' || pc == '/' || pc == '\\')
+		map_writes_this_frame += n;
+		/* Only capture true transient spell/bolt projectiles -- NEVER full-map panel redraws! */
+		if (n == 1 && map_writes_this_frame <= 8)
 		{
-			int gx = p_ptr->panel_x1 + (x - COL_MAP);
-			int gy = p_ptr->panel_y1 + (y - ROW_MAP);
-			if (proj_fx_count >= MAX_PROJ) proj_fx_count = 0;
-			proj_fx[proj_fx_count].gx = gx;
-			proj_fx[proj_fx_count].gy = gy;
-			proj_fx[proj_fx_count].attr = a;
-			proj_fx[proj_fx_count].ch = pc;
-			proj_fx[proj_fx_count].expire = SDL_GetTicks() + 140;
-			proj_fx_count++;
+			char pc = s[0];
+			if (pc == '*' || pc == '|' || pc == '-' || pc == '/' || pc == '\\')
+			{
+				int gx = p_ptr->panel_x1 + (x - COL_MAP);
+				int gy = p_ptr->panel_y1 + (y - ROW_MAP);
+				if (in_bounds2(gx, gy))
+				{
+					cave_type *cp = area(gx, gy);
+					byte ft = parea(gx, gy)->feat;
+					if (cp->o_idx == 0 && ft != FEAT_MAGMA_K && ft != FEAT_QUARTZ_K)
+					{
+						if (proj_fx_count >= MAX_PROJ) proj_fx_count = 0;
+						proj_fx[proj_fx_count].gx = gx;
+						proj_fx[proj_fx_count].gy = gy;
+						proj_fx[proj_fx_count].attr = a;
+						proj_fx[proj_fx_count].ch = pc;
+						proj_fx[proj_fx_count].expire = SDL_GetTicks() + 140;
+						proj_fx_count++;
+					}
+				}
+			}
 		}
 	}
 	term_dirty = 1;
@@ -4921,6 +6292,7 @@ static void Term_nuke_sdl(term *t)
 static void hook_quit(cptr str)
 {
 	(void)str;
+	sfx_shutdown();
 	term_glyph_cache_clear();
 	hud_glyph_cache_clear();
 	free_iso_strips();
@@ -4985,6 +6357,7 @@ errr init_sdl(void)
 	SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
 
 	rf_load_prefs();
+	if (rf_sfx) sfx_init();
 	p = &rf_scales[rf_scale];
 
 	hud_font = open_font_file("topaz8.ttf", 16);

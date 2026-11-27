@@ -29,15 +29,20 @@ Built from the ground up for D-pad and handheld buttons — with 3D isometric te
 - **Graphical Town Shops & Home**: Auto-opens inside any shop or your Home with `[Buy / Home Stock]` and `[Sell / Stash]` tabs, live gold counter, shopkeeper prices, `A` buy/sell/confirm, `X` item card, and `B` exit.
 - **Graphical Spellbook & 1-Tap Quick-Cast (`Select → Spellbook`)**: `[Cast]` / `[Study (+N)]` tabs with spellbook sprites, Mana cost, Fail %, and effect info, plus 1-tap `Quick-Cast Last`.
 - **Graphical Floor Loot Card**: Standing on 2+ floor items triggers `A:Loot (N)` with sprite list (`A:Get`, `Y:Get All`, `X:Info`).
-- **Graphical Character Sheet, Overhead Tactical Map & Stairs Transition**: Portrait, stats, combat summary, full-screen pannable tactical map (`D-pad` pan, `X` re-center), and seamless level-transition cards with zero ASCII flashing.
+- **Graphical Title & Save Loader Screen**: Ancient Red Dragon crest with one-tap `Continue Saved Hero` or `Begin New Adventure`.
+- **Visual `Hold Y` 4-Slot Quick-Action Wheel**: Hold `Y` to pop up a live 4-way compass overlay over the dungeon showing your 4 pinned spells/items (`Up` / `Right` / `Down` / `Left`) with Gervais sprites & remaining qty/MP; tap a direction to fire immediately, or release `Y` cleanly to open Inventory. Bind any item (Inventory → `Bind Y-Wheel`) or spell (Spellbook → `Y`), persisted automatically.
+- **Graphical Monster Lore Card & Message Log**: Press `Y` while looking at a monster (or `Select → Monster Lore`) for a graphical bestiary card (sprite, HP/AC, speed comparison, melee blows, resistances/breaths, kill count), and `Select → Message Log` for a color-coded scrollable combat log.
+- **Graphical Character Sheet, Overhead Tactical Map (w/ Tap-to-Travel) & Stairs Transition**: Portrait, stats, combat summary, full-screen pannable tactical map (`D-pad` pan, `A` BFS auto-travel to crosshair, `X` re-center), and seamless level-transition cards with zero ASCII flashing.
 
 ### Controls & Quality of Life
+- **BFS Auto-Explore (`Hold R + A`) & Map Auto-Travel**: Modern DCSS / Caves of Qud-style auto-exploration that steps toward unexplored fog, loot, and closed doors — halting immediately on any visible monster, HP loss, status hazard, prompt, or button press.
 - **Caves of Qud-Style 8-Way Movement**:
   - **Hold `L` + D-pad** → 45° diagonal movement (`Up`=NW, `Right`=NE, `Down`=SE, `Left`=SW) with `[DIAG]` HUD badge (simultaneous D-pad chording also works).
-  - **Hold `R` + D-pad** → Auto-run / sprint (`[RUN]` HUD badge).
+  - **Hold `R` + D-pad** → Auto-run / sprint (`[RUN]` HUD badge); **Hold `R` + `A`** → Auto-Explore.
   - **Tap `L`** → On-Screen Keyboard; **Tap `R`** → Paged All-Commands menu.
-- **Smart Context `A` Button** (with live HUD pill): Automatically adapts to your tile and neighbors — **Go Down/Up Stairs → Pick Up / Floor Loot → Attack Adjacent Monster → Open Closed Door → Disarm Trap → Enter Shop → Search**, plus `A=Yes` / `B=No` on `[y/n]` & `[y/n/k]` prompts and `A=More` on `-more-`.
-- **External SD Persistence**: Saves, preferences (`rf_tk_display.cfg`), bones, and high scores are stored cleanly in `/media/RETROFW/.zangband` (with one-time migration from `/home/retrofw/.zangband`).
+- **Smart Context `A` Button** (with live HUD pill): Automatically adapts to your tile and neighbors — **Go Down/Up Stairs → Pick Up / Floor Loot → Attack Adjacent Monster → Open Closed Door → Disarm Trap → Enter Shop → Quick-Cast at Target → Search**, plus `A=Yes` / `B=No` on `[y/n]` & `[y/n/k]` prompts and `A=More` on `-more-`.
+- **Survival Alerts & Toggleable Retro SFX**: Low-HP pulsing crimson border (`<30%`), Low-Torch `Lite!` HUD warning (`<500` turns), and toggleable procedural SDL2 sound effects (`Start → Sound SFX: On/Off`).
+- **External SD Persistence**: Saves, preferences (`rf_tk_display.cfg`), Quick-Wheel bindings, bones, and high scores are stored cleanly in `/media/RETROFW/.zangband`.
 
 ---
 
