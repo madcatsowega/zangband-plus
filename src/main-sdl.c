@@ -26,9 +26,11 @@
 #include <SDL_ttf.h>
 #include <SDL_image.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 /* Native RS-97 Plus physical framebuffer dimensions (2:1 wide pixels) */
 #define RF_W 320
@@ -175,6 +177,8 @@ static int mod_y_held = 0;
 static int mod_y_used = 0;
 static int map_writes_this_frame = 0;
 static int title_show_credits = 0;
+static Uint32 last_present_ms = 0;
+static int pending_redraw = 0;
 
 /* Transient spell/arrow projectile overlay */
 #define MAX_PROJ 24
@@ -279,7 +283,9 @@ typedef enum {
 	UI_STORE_INFO,
 	UI_BIND_WHEEL,
 	UI_MON_INFO,
-	UI_MSGLOG
+	UI_MSGLOG,
+	UI_TITLE_NEW,
+	UI_TITLE_DEL
 } ui_mode_t;
 
 static ui_mode_t ui_mode = UI_NONE;
@@ -353,9 +359,25 @@ static wheel_slot_t wheel_slots[4];
 static wheel_slot_t wheel_pending_bind;
 static ui_mode_t wheel_bind_return = UI_NONE;
 
-/* Graphical Monster Lore & Message Log state */
+/* Graphical Monster Lore, Message Log & Character Sheet Tab state */
 static int ui_mon_ridx = 0;
 static int ui_msg_scroll = 0;
+static int ui_char_tab = 0; /* 0 = Overview, 1 = Resists & Skills */
+
+/* Multi-Character Save Manager state (Title Screen) */
+#define MAX_TITLE_SAVES 16
+typedef struct {
+	char filename[64];
+	char disp_name[32];
+	long size_kb;
+} title_save_t;
+
+static title_save_t title_saves[MAX_TITLE_SAVES];
+static int title_save_n = 0;
+static int title_saves_scanned = 0;
+static int title_sel = 0;        /* 0..title_save_n-1 = saves, title_save_n = + New Character */
+static char new_hero_name[20] = "";
+static int new_name_r = 0, new_name_c = 0;
 
 /* BFS Auto-Explore & Map Auto-Travel state */
 #define AUTO_NONE    0
@@ -365,6 +387,7 @@ static int auto_mode = AUTO_NONE;
 static int auto_tx = 0, auto_ty = 0;
 static int auto_start_hp = 0;
 static int auto_prev_x = -1, auto_prev_y = -1;
+static int auto_prev2_x = -1, auto_prev2_y = -1;
 static int auto_stuck = 0;
 static Uint32 auto_next_tick = 0;
 
@@ -374,6 +397,11 @@ static byte  bfs_vis[BFS_SZ];
 static short bfs_qx[BFS_SZ];
 static short bfs_qy[BFS_SZ];
 static byte  bfs_dir[BFS_SZ];
+
+/* Per-level visited grid so Auto-Explore NEVER oscillates between explored squares */
+static byte auto_visited[MAX_HGT * MAX_WID];
+static int  auto_vis_depth = -999;
+static int  auto_vis_wx = -999, auto_vis_wy = -999;
 
 /* Graphical Inventory / Equipment state */
 #define MAX_UI_INV 64
@@ -419,26 +447,14 @@ typedef struct { const char *name; int ch; int ctrl; } cmd_item_t;
 typedef struct { const char *title; const cmd_item_t *items; int n; } cmd_page_t;
 
 static const cmd_item_t cmds_action[] = {
-	{ "Auto-Explore  (R+A)",   ACT_AUTOEXP,   0 },
-	{ "Inventory / Equip (Y)", ACT_INVEN,     0 },
-	{ "Spellbook / Cast (m)",  ACT_SPELL,     0 },
-	{ "Quick-Cast Last",       ACT_QCAST,     0 },
-	{ "Character Sheet",       ACT_CHAR,      0 },
-	{ "Monster Lore",          ACT_MONINFO,   0 },
-	{ "Overhead Map (Travel)", ACT_OVERMAP,   0 },
-	{ "Message / Combat Log",  ACT_MSGLOG,    0 },
-	{ "Rest Until Healed",     ACT_REST_FULL, 0 },
-	{ "Get / Pick up    (g)",  ACT_PICKUP,    0 },
-	{ "Open door/chest  (o)",  'o',           0 },
-	{ "Close door       (c)",  'c',           0 },
-	{ "Search           (s)",  's',           0 },
-	{ "Look around      (l)",  'l',           0 },
-	{ "Target monster   (*)",  '*',           0 },
-	{ "Go down stairs   (>)",  '>',           0 },
-	{ "Go up stairs     (<)",  '<',           0 },
-	{ "Disarm trap      (D)",  'D',           0 },
-	{ "Cycle View Mode",       ACT_VIEW,      0 },
-	{ "Cycle Zoom Level",      ACT_ZOOM,      0 },
+	{ "Auto-Explore      (R+A)", ACT_AUTOEXP,   0 },
+	{ "Overhead Map (Travel)",   ACT_OVERMAP,   0 },
+	{ "Character Sheet",         ACT_CHAR,      0 },
+	{ "Spellbook / Cast",        ACT_SPELL,     0 },
+	{ "Quick-Cast Last",         ACT_QCAST,     0 },
+	{ "Monster Lore",            ACT_MONINFO,   0 },
+	{ "Message & Combat Log",    ACT_MSGLOG,    0 },
+	{ "Rest Until Healed",       ACT_REST_FULL, 0 },
 };
 static const int n_action = (int)(sizeof cmds_action / sizeof cmds_action[0]);
 
@@ -2388,20 +2404,60 @@ static int auto_grid_walkable(int gx, int gy, int allow_shop_target, int tx, int
 	return 1;
 }
 
+static int auto_vis_index(int gx, int gy)
+{
+	int lx = gx, ly = gy;
+	if (p_ptr->depth == 0)
+	{
+		lx = gx - (int)p_ptr->min_wid;
+		ly = gy - (int)p_ptr->min_hgt;
+	}
+	if (lx < 0 || ly < 0 || lx >= MAX_WID || ly >= MAX_HGT) return -1;
+	return ly * MAX_WID + lx;
+}
+
+static void auto_vis_sync_level(void)
+{
+	if (!p_ptr) return;
+	if (auto_vis_depth != p_ptr->depth ||
+	    (p_ptr->depth == 0 && (auto_vis_wx != (int)p_ptr->min_wid || auto_vis_wy != (int)p_ptr->min_hgt)))
+	{
+		memset(auto_visited, 0, sizeof(auto_visited));
+		auto_vis_depth = p_ptr->depth;
+		auto_vis_wx = (int)p_ptr->min_wid;
+		auto_vis_wy = (int)p_ptr->min_hgt;
+	}
+}
+
+static void auto_mark_visited(int gx, int gy)
+{
+	int idx = auto_vis_index(gx, gy);
+	if (idx >= 0) auto_visited[idx] = 1;
+}
+
+static int auto_is_visited(int gx, int gy)
+{
+	int idx = auto_vis_index(gx, gy);
+	return (idx >= 0) ? (int)auto_visited[idx] : 0;
+}
+
 static int auto_grid_is_explore_goal(int gx, int gy)
 {
-	static const int ddx[8] = { -1, 0, 1, -1, 1, -1, 0, 1 };
-	static const int ddy[8] = { -1,-1,-1,  0, 0,  1, 1, 1 };
+	/* Cardinal-only neighbors avoid permanently-unseen diagonal rock behind wall corners! */
+	static const int cdx[4] = {  0,  0, -1,  1 };
+	static const int cdy[4] = { -1,  1,  0,  0 };
 	cave_type *c = area(gx, gy);
 	int i;
 
 	if (gx == p_ptr->px && gy == p_ptr->py) return 0;
+	if (auto_is_visited(gx, gy)) return 0;
+
 	if (parea(gx, gy)->feat == FEAT_CLOSED) return 1;
 	if (c->o_idx > 0 && (o_list[c->o_idx].info & OB_SEEN)) return 1;
 
-	for (i = 0; i < 8; i++)
+	for (i = 0; i < 4; i++)
 	{
-		int nx = gx + ddx[i], ny = gy + ddy[i];
+		int nx = gx + cdx[i], ny = gy + cdy[i];
 		if (in_bounds2(nx, ny) && parea(nx, ny)->feat == FEAT_NONE)
 			return 1;
 	}
@@ -2527,9 +2583,13 @@ static void start_auto_explore(void)
 {
 	if (!p_ptr || !character_dungeon) return;
 	ui_mode = UI_NONE;
+	auto_vis_sync_level();
+	auto_mark_visited(p_ptr->px, p_ptr->py);
 	auto_start_hp = (int)p_ptr->chp;
 	auto_prev_x = -1;
 	auto_prev_y = -1;
+	auto_prev2_x = -1;
+	auto_prev2_y = -1;
 	auto_stuck = 0;
 	if (auto_danger_present())
 	{
@@ -2551,6 +2611,8 @@ static void start_auto_travel(int tx, int ty)
 	auto_start_hp = (int)p_ptr->chp;
 	auto_prev_x = -1;
 	auto_prev_y = -1;
+	auto_prev2_x = -1;
+	auto_prev2_y = -1;
 	auto_stuck = 0;
 	if (auto_danger_present() || (tx == p_ptr->px && ty == p_ptr->py))
 	{
@@ -2569,12 +2631,16 @@ static void auto_step_tick(void)
 	cave_type *ch;
 
 	if (auto_mode == AUTO_NONE) return;
+	auto_vis_sync_level();
 	if (auto_danger_present())
 	{
 		stop_auto_move();
 		present_all();
 		return;
 	}
+
+	/* Mark current square visited so we NEVER bounce back to it */
+	auto_mark_visited(p_ptr->px, p_ptr->py);
 
 	/* Stop if we just stepped onto loot (in explore) or reached destination (in travel) */
 	ch = area(p_ptr->px, p_ptr->py);
@@ -2592,8 +2658,9 @@ static void auto_step_tick(void)
 		return;
 	}
 
-	/* Stuck guard (e.g., locked door or invisible blocker) */
-	if (auto_prev_x == p_ptr->px && auto_prev_y == p_ptr->py)
+	/* Stuck / 2-step oscillation guard */
+	if ((auto_prev_x == p_ptr->px && auto_prev_y == p_ptr->py) ||
+	    (auto_prev2_x == p_ptr->px && auto_prev2_y == p_ptr->py))
 	{
 		auto_stuck++;
 		if (auto_stuck >= 2)
@@ -2616,9 +2683,11 @@ static void auto_step_tick(void)
 		return;
 	}
 
+	auto_prev2_x = auto_prev_x;
+	auto_prev2_y = auto_prev_y;
 	auto_prev_x = p_ptr->px;
 	auto_prev_y = p_ptr->py;
-	auto_next_tick = SDL_GetTicks() + 36;
+	auto_next_tick = SDL_GetTicks() + 42;
 	if (need_open) push_key('o');
 	push_key(dir);
 }
@@ -3708,78 +3777,238 @@ static void draw_graphical_item_info(void)
 	hud_text_rgb(left + 14, top + ph - 24, 150, 235, 150, "Press A / B to return", 32);
 }
 
+static const char *skill_rating_str(int val, int div, Uint8 *r, Uint8 *g, Uint8 *b)
+{
+	int v = (div > 0) ? (val / div) : val;
+	if (v < 0)       { *r = 240; *g = 90;  *b = 90;  return "Very Bad"; }
+	if (v < 2)       { *r = 245; *g = 135; *b = 90;  return "Bad"; }
+	if (v < 4)       { *r = 235; *g = 195; *b = 100; return "Poor"; }
+	if (v < 6)       { *r = 225; *g = 225; *b = 140; return "Fair"; }
+	if (v < 9)       { *r = 165; *g = 235; *b = 155; return "Good"; }
+	if (v < 12)      { *r = 120; *g = 240; *b = 185; return "Very Good"; }
+	if (v < 16)      { *r = 110; *g = 225; *b = 255; return "Superb"; }
+	if (v < 22)      { *r = 185; *g = 165; *b = 255; return "Heroic"; }
+	*r = 255; *g = 220; *b = 95;
+	return "Amber";
+}
+
 static void draw_graphical_charsheet(void)
 {
 	static const char *snames[6] = { "STR", "INT", "WIS", "DEX", "CON", "CHR" };
-	int left = 8, top = 14, pw = RF_W - 16, ph = RF_H - 28;
+	int left = 6, top = 10, pw = RF_W - 12, ph = RF_H - 20;
 	int i, y;
-	char buf[64], sv[16];
+	char buf[80], sv[16];
 	const char *rname, *cname;
 
 	if (!p_ptr) return;
 	update_player_sprite();
 
-	fill_rect(0, 0, RF_W, RF_H, 0, 0, 0, 140);
-	fill_rect(left, top, pw, ph, 14, 18, 30, 248);
+	fill_rect(0, 0, RF_W, RF_H, 0, 0, 0, 145);
+	fill_rect(left, top, pw, ph, 14, 18, 30, 250);
 	draw_box(left, top, pw, ph, 185, 165, 105, 255);
 
-	/* Portrait + Identity */
-	fill_rect(left + 10, top + 10, 36, 68, 24, 30, 46, 255);
-	draw_box(left + 10, top + 10, 36, 68, 135, 145, 170, 255);
-	if (dvg_loaded)
-		blit_dvg_tile(player_dvg_tile.row, player_dvg_tile.col,
-		              left + 12, top + 12, 32, 64, 255, 255, 255);
+	/* Two Tabs: Overview | Resists & Skills */
+	fill_rect(left + 6, top + 6, 144, 22,
+	          ui_char_tab == 0 ? 55 : 26, ui_char_tab == 0 ? 95 : 32, ui_char_tab == 0 ? 175 : 48, 255);
+	hud_text_rgb(left + 32, top + 9, 255, 255, 255, "Overview", 12);
 
-	rname = (p_ptr->rp.prace < MAX_RACES) ? race_info[p_ptr->rp.prace].title : "Human";
-	cname = (p_ptr->rp.pclass < MAX_CLASS) ? class_info[p_ptr->rp.pclass].title : "Warrior";
-	hud_text_rgb(left + 54, top + 12, 250, 230, 140,
-	             player_name[0] ? player_name : "Hero", 28);
-	sprintf(buf, "%s %s", rname, cname);
-	hud_text_rgb(left + 54, top + 32, 190, 215, 250, buf, 28);
-	sprintf(buf, "Level %-2d   Depth: %d'", (int)p_ptr->lev, (int)p_ptr->depth * 50);
-	hud_text_rgb(left + 54, top + 52, 220, 225, 235, buf, 28);
+	fill_rect(left + 156, top + 6, 146, 22,
+	          ui_char_tab == 1 ? 55 : 26, ui_char_tab == 1 ? 95 : 32, ui_char_tab == 1 ? 175 : 48, 255);
+	hud_text_rgb(left + 166, top + 9, 255, 255, 255, "Resists & Skills", 16);
 
-	fill_rect(left + 4, top + 86, pw - 8, 2, 100, 110, 135, 255);
+	fill_rect(left + 4, top + 32, pw - 8, 2, 100, 110, 135, 255);
 
-	/* Stats (2 columns x 3 rows) */
-	y = top + 96;
-	for (i = 0; i < 6; i++)
+	if (ui_char_tab == 0)
 	{
-		int col_x = left + 12 + (i / 3) * 144;
-		int row_y = y + (i % 3) * 22;
-		fmt_stat_val(p_ptr->stat[i].use, sv);
-		sprintf(buf, "%s:%s", snames[i], sv);
-		hud_text_rgb(col_x, row_y, 140, 230, 255, buf, 14);
+		/* ---- TAB 0: OVERVIEW & COMBAT ---- */
+		long next_xp = 0;
+		object_type *wpn = &p_ptr->equipment[EQUIP_WIELD];
+		char buffs[80];
+
+		fill_rect(left + 10, top + 40, 36, 68, 24, 30, 46, 255);
+		draw_box(left + 10, top + 40, 36, 68, 135, 145, 170, 255);
+		if (dvg_loaded)
+			blit_dvg_tile(player_dvg_tile.row, player_dvg_tile.col,
+			              left + 12, top + 42, 32, 64, 255, 255, 255);
+
+		rname = (p_ptr->rp.prace < MAX_RACES) ? race_info[p_ptr->rp.prace].title : "Human";
+		cname = (p_ptr->rp.pclass < MAX_CLASS) ? class_info[p_ptr->rp.pclass].title : "Warrior";
+		hud_text_rgb(left + 54, top + 40, 250, 230, 140,
+		             player_name[0] ? player_name : "Hero", 28);
+		sprintf(buf, "%s %s", rname, cname);
+		hud_text_rgb(left + 54, top + 58, 190, 215, 250, buf, 28);
+		if (p_ptr->spell.r[0].realm >= 1 && p_ptr->spell.r[0].realm <= 7)
+		{
+			sprintf(buf, "%s%s%s",
+			        realm_names[p_ptr->spell.r[0].realm],
+			        (p_ptr->spell.r[1].realm >= 1 && p_ptr->spell.r[1].realm <= 7) ? " / " : "",
+			        (p_ptr->spell.r[1].realm >= 1 && p_ptr->spell.r[1].realm <= 7) ? realm_names[p_ptr->spell.r[1].realm] : "");
+			hud_text_rgb(left + 54, top + 76, 185, 165, 245, buf, 28);
+		}
+		sprintf(buf, "Lv %-2d  Depth: %d'  Turn:%ld",
+		        (int)p_ptr->lev, (int)p_ptr->depth * 50, (long)turn);
+		hud_text_rgb(left + 54, top + 94, 215, 220, 235, buf, 29);
+
+		fill_rect(left + 4, top + 114, pw - 8, 2, 100, 110, 135, 255);
+
+		/* Stats (2 columns x 3 rows, yellow when drained!) */
+		y = top + 122;
+		for (i = 0; i < 6; i++)
+		{
+			int col_x = left + 12 + (i / 3) * 144;
+			int row_y = y + (i % 3) * 20;
+			int drained = (p_ptr->stat[i].cur < p_ptr->stat[i].max);
+			fmt_stat_val(p_ptr->stat[i].use, sv);
+			sprintf(buf, "%s:%s", snames[i], sv);
+			hud_text_rgb(col_x, row_y, drained ? 245 : 140, drained ? 210 : 230, drained ? 85 : 255, buf, 14);
+		}
+
+		y += 66;
+		fill_rect(left + 4, y - 4, pw - 8, 2, 100, 110, 135, 255);
+
+		sprintf(buf, "HP: %d/%d     SP: %d/%d",
+		        (int)p_ptr->chp, (int)p_ptr->mhp, (int)p_ptr->csp, (int)p_ptr->msp);
+		hud_text_rgb(left + 12, y + 4, 255, 245, 220, buf, 35);
+
+		if (p_ptr->lev < PY_MAX_LEVEL)
+			next_xp = ((long)player_exp[p_ptr->lev - 1] * (long)p_ptr->expfact) / 100L;
+		sprintf(buf, "XP: %-8ld  Next: %ld", (long)p_ptr->exp, next_xp);
+		hud_text_rgb(left + 12, y + 24, 240, 225, 130, buf, 35);
+
+		sprintf(buf, "Gold: %-8ld AC: %d  Spd: %+d",
+		        (long)p_ptr->au, (int)(p_ptr->dis_ac + p_ptr->dis_to_a), (int)(p_ptr->pspeed - 110));
+		hud_text_rgb(left + 12, y + 44, 170, 235, 175, buf, 35);
+
+		sprintf(buf, "Melee: (%+d,%+d)  %d blows/rd",
+		        (int)p_ptr->dis_to_h, (int)p_ptr->dis_to_d, (int)p_ptr->num_blow);
+		hud_text_rgb(left + 12, y + 64, 225, 230, 245, buf, 35);
+
+		if (wpn->k_idx)
+		{
+			char wn[64];
+			object_desc(wn, wpn, FALSE, 1, sizeof(wn));
+			sprintf(buf, "Wpn: %.30s", wn);
+		}
+		else
+		{
+			strcpy(buf, "Wpn: Bare hands");
+		}
+		hud_text_rgb(left + 12, y + 84, 245, 210, 145, buf, 35);
+
+		sprintf(buf, "Shots: %d/rd   Wt: %d.%d lb",
+		        (int)p_ptr->num_fire, p_ptr->total_weight / 10, p_ptr->total_weight % 10);
+		hud_text_rgb(left + 12, y + 104, 185, 195, 215, buf, 35);
+
+		sprintf(buf, "Light: %d'   Infra: %d'   MaxLv: %d",
+		        (int)p_ptr->cur_lite * 10, (int)p_ptr->see_infra * 10, (int)p_ptr->max_lev);
+		hud_text_rgb(left + 12, y + 124, 170, 200, 230, buf, 35);
+
+		/* Active Timed Buffs / Conditions */
+		y += 150;
+		fill_rect(left + 4, y - 4, pw - 8, 2, 90, 100, 125, 255);
+		buffs[0] = '\0';
+		if (p_ptr->tim.fast)        strcat(buffs, "Haste ");
+		if (p_ptr->tim.hero)        strcat(buffs, "Hero ");
+		if (p_ptr->tim.shero)       strcat(buffs, "Berserk ");
+		if (p_ptr->tim.blessed)     strcat(buffs, "Bless ");
+		if (p_ptr->tim.shield)      strcat(buffs, "Shield ");
+		if (p_ptr->tim.protevil)    strcat(buffs, "ProtEvl ");
+		if (p_ptr->tim.invis)       strcat(buffs, "SeeInv ");
+		if (p_ptr->tim.invuln)      strcat(buffs, "Invuln ");
+		if (p_ptr->tim.oppose_fire) strcat(buffs, "OpFire ");
+		if (p_ptr->tim.oppose_cold) strcat(buffs, "OpCold ");
+		if (p_ptr->tim.oppose_acid) strcat(buffs, "OpAcid ");
+		if (p_ptr->tim.oppose_elec) strcat(buffs, "OpElec ");
+		hud_text_rgb(left + 12, y + 4, 240, 215, 130, "Active Effects:", 34);
+		hud_text_rgb(left + 12, y + 24, buffs[0] ? 135 : 145, buffs[0] ? 240 : 155, buffs[0] ? 185 : 175,
+		             buffs[0] ? buffs : "None active", 35);
+	}
+	else
+	{
+		/* ---- TAB 1: RESISTANCES, ABILITIES & SKILLS ---- */
+		typedef struct { const char *tag; int imm; int res; } res_row_t;
+		res_row_t res[18];
+		int rn = 0;
+
+		res[rn].tag = "Acid "; res[rn].imm = (p_ptr->flags[1] & TR1_IM_ACID) != 0; res[rn].res = ((p_ptr->flags[1] & TR1_RES_ACID) || p_ptr->tim.oppose_acid); rn++;
+		res[rn].tag = "Elec "; res[rn].imm = (p_ptr->flags[1] & TR1_IM_ELEC) != 0; res[rn].res = ((p_ptr->flags[1] & TR1_RES_ELEC) || p_ptr->tim.oppose_elec); rn++;
+		res[rn].tag = "Fire "; res[rn].imm = (p_ptr->flags[1] & TR1_IM_FIRE) != 0; res[rn].res = ((p_ptr->flags[1] & TR1_RES_FIRE) || p_ptr->tim.oppose_fire); rn++;
+		res[rn].tag = "Cold "; res[rn].imm = (p_ptr->flags[1] & TR1_IM_COLD) != 0; res[rn].res = ((p_ptr->flags[1] & TR1_RES_COLD) || p_ptr->tim.oppose_cold); rn++;
+		res[rn].tag = "Pois "; res[rn].imm = (p_ptr->flags[1] & TR1_IM_POIS) != 0; res[rn].res = ((p_ptr->flags[1] & TR1_RES_POIS) || p_ptr->tim.oppose_pois); rn++;
+		res[rn].tag = "Fear "; res[rn].imm = 0; res[rn].res = (p_ptr->flags[1] & TR1_RES_FEAR) != 0; rn++;
+
+		res[rn].tag = "Lite "; res[rn].imm = (p_ptr->flags[3] & TR3_IM_LITE) != 0; res[rn].res = (p_ptr->flags[1] & TR1_RES_LITE) != 0; rn++;
+		res[rn].tag = "Dark "; res[rn].imm = (p_ptr->flags[3] & TR3_IM_DARK) != 0; res[rn].res = (p_ptr->flags[1] & TR1_RES_DARK) != 0; rn++;
+		res[rn].tag = "Blind"; res[rn].imm = 0; res[rn].res = (p_ptr->flags[1] & TR1_RES_BLIND) != 0; rn++;
+		res[rn].tag = "Conf "; res[rn].imm = 0; res[rn].res = (p_ptr->flags[1] & TR1_RES_CONF) != 0; rn++;
+		res[rn].tag = "Sound"; res[rn].imm = 0; res[rn].res = (p_ptr->flags[1] & TR1_RES_SOUND) != 0; rn++;
+		res[rn].tag = "Shard"; res[rn].imm = 0; res[rn].res = (p_ptr->flags[1] & TR1_RES_SHARDS) != 0; rn++;
+
+		res[rn].tag = "Nethr"; res[rn].imm = 0; res[rn].res = (p_ptr->flags[1] & TR1_RES_NETHER) != 0; rn++;
+		res[rn].tag = "Chaos"; res[rn].imm = 0; res[rn].res = (p_ptr->flags[1] & TR1_RES_CHAOS) != 0; rn++;
+		res[rn].tag = "Disen"; res[rn].imm = 0; res[rn].res = (p_ptr->flags[1] & TR1_RES_DISEN) != 0; rn++;
+		res[rn].tag = "FreeA"; res[rn].imm = 0; res[rn].res = (p_ptr->flags[1] & TR1_FREE_ACT) != 0; rn++;
+		res[rn].tag = "HoldL"; res[rn].imm = 0; res[rn].res = (p_ptr->flags[1] & TR1_HOLD_LIFE) != 0; rn++;
+		res[rn].tag = "SeeIv"; res[rn].imm = 0; res[rn].res = ((p_ptr->flags[2] & TR2_SEE_INVIS) || p_ptr->tim.invis); rn++;
+
+		hud_text_rgb(left + 10, top + 40, 240, 215, 130, "Resistances & Immunities:", 34);
+		y = top + 60;
+		for (i = 0; i < rn; i++)
+		{
+			int cx = left + 10 + (i / 6) * 98;
+			int ry = y + (i % 6) * 20;
+			const char *st = res[i].imm ? "IMM" : (res[i].res ? "YES" : "---");
+			Uint8 cr = res[i].imm ? 105 : (res[i].res ? 125 : 110);
+			Uint8 cg = res[i].imm ? 235 : (res[i].res ? 240 : 120);
+			Uint8 cb = res[i].imm ? 255 : (res[i].res ? 140 : 140);
+			sprintf(buf, "%s:%s", res[i].tag, st);
+			hud_text_rgb(cx, ry, cr, cg, cb, buf, 11);
+		}
+
+		/* Extra Passive Abilities */
+		y = top + 186;
+		{
+			char ab[72];
+			ab[0] = '\0';
+			if (p_ptr->flags[2] & TR2_TELEPATHY)   strcat(ab, "ESP ");
+			if (p_ptr->flags[2] & TR2_REGEN)       strcat(ab, "Regen ");
+			if (p_ptr->flags[2] & TR2_FEATHER)     strcat(ab, "Feather ");
+			if (p_ptr->flags[2] & TR2_SLOW_DIGEST) strcat(ab, "SlowDig ");
+			if (ab[0])
+			{
+				sprintf(buf, "Traits: %s", ab);
+				hud_text_rgb(left + 10, y, 165, 225, 255, buf, 35);
+			}
+		}
+
+		/* Core Skills */
+		y = top + 214;
+		fill_rect(left + 4, y - 4, pw - 8, 2, 100, 110, 135, 255);
+		hud_text_rgb(left + 10, y + 4, 240, 215, 130, "Character Skills:", 34);
+		y += 26;
+		{
+			struct { const char *n; int val; int div; } sk[8];
+			sk[0].n = "Fighting"; sk[0].val = p_ptr->skills[SKILL_THN]; sk[0].div = 12;
+			sk[1].n = "Bows    "; sk[1].val = p_ptr->skills[SKILL_THB]; sk[1].div = 12;
+			sk[2].n = "Saving  "; sk[2].val = p_ptr->skills[SKILL_SAV]; sk[2].div = 10;
+			sk[3].n = "Stealth "; sk[3].val = p_ptr->skills[SKILL_STL]; sk[3].div = 1;
+			sk[4].n = "Percept "; sk[4].val = p_ptr->skills[SKILL_FOS]; sk[4].div = 6;
+			sk[5].n = "Search  "; sk[5].val = p_ptr->skills[SKILL_SNS]; sk[5].div = 6;
+			sk[6].n = "Disarm  "; sk[6].val = p_ptr->skills[SKILL_DIS]; sk[6].div = 8;
+			sk[7].n = "Device  "; sk[7].val = p_ptr->skills[SKILL_DEV]; sk[7].div = 6;
+			for (i = 0; i < 8; i++)
+			{
+				Uint8 sr, sg, sb;
+				const char *rat = skill_rating_str(sk[i].val, sk[i].div, &sr, &sg, &sb);
+				sprintf(buf, "%s : %-9s (%d)", sk[i].n, rat, sk[i].val);
+				hud_text_rgb(left + 12, y + i * 20, sr, sg, sb, buf, 34);
+			}
+		}
 	}
 
-	y += 74;
-	fill_rect(left + 4, y - 4, pw - 8, 2, 100, 110, 135, 255);
-
-	sprintf(buf, "HP: %d / %d    SP: %d / %d",
-	        (int)p_ptr->chp, (int)p_ptr->mhp, (int)p_ptr->csp, (int)p_ptr->msp);
-	hud_text_rgb(left + 12, y + 6, 255, 245, 220, buf, 34);
-	sprintf(buf, "XP: %-9ld Gold: %ld", (long)p_ptr->exp, (long)p_ptr->au);
-	hud_text_rgb(left + 12, y + 26, 240, 220, 120, buf, 34);
-	sprintf(buf, "AC: %-4d  Speed: %+d",
-	        (int)(p_ptr->dis_ac + p_ptr->dis_to_a), (int)(p_ptr->pspeed - 110));
-	hud_text_rgb(left + 12, y + 46, 170, 235, 170, buf, 34);
-	sprintf(buf, "Melee: (%+d,%+d) %d blows/rd",
-	        (int)p_ptr->dis_to_h, (int)p_ptr->dis_to_d, (int)p_ptr->num_blow);
-	hud_text_rgb(left + 12, y + 66, 220, 225, 240, buf, 34);
-	sprintf(buf, "Shots: %d/rd   Weight: %d.%d lb",
-	        (int)p_ptr->num_fire, p_ptr->total_weight / 10, p_ptr->total_weight % 10);
-	hud_text_rgb(left + 12, y + 86, 185, 195, 215, buf, 34);
-
-	y += 116;
-	fill_rect(left + 4, y - 4, pw - 8, 2, 100, 110, 135, 255);
-	hud_text_rgb(left + 12, y + 6, 240, 215, 130, "Controls Quick-Ref:", 34);
-	hud_text_rgb(left + 12, y + 26, 195, 205, 225, "A:Smart Act  Y:Inv/Equip  X:Look", 34);
-	hud_text_rgb(left + 12, y + 46, 195, 205, 225, "Hold L+Pad:Diag  Hold R+Pad:Run", 34);
-	hud_text_rgb(left + 12, y + 66, 195, 205, 225, "Tap L:OSK  Tap R:Cmds  St:System", 34);
-
 	fill_rect(left + 4, top + ph - 26, pw - 8, 2, 100, 110, 135, 255);
-	hud_text_rgb(left + 12, top + ph - 21, 150, 235, 150,
-	             "X:Full ASCII Sheet (C)  A/B:Back", 35);
+	hud_text_rgb(left + 10, top + ph - 21, 150, 235, 150,
+	             "L/R:Tab  X:ASCII(C)  A/B:Close", 35);
 }
 
 static void draw_graphical_obj_card(const object_type *o, const char *desc,
@@ -4610,27 +4839,89 @@ static int is_title_screen_active(void)
 	return 0;
 }
 
+static void scan_title_saves(void)
+{
+	DIR *dp;
+	struct dirent *de;
+
+	title_save_n = 0;
+	title_saves_scanned = 1;
+	if (!ANGBAND_DIR_SAVE || !ANGBAND_DIR_SAVE[0]) return;
+
+	dp = opendir(ANGBAND_DIR_SAVE);
+	if (!dp) return;
+
+	while ((de = readdir(dp)) != NULL && title_save_n < MAX_TITLE_SAVES)
+	{
+		char full[1024];
+		struct stat st;
+		const char *nm = de->d_name;
+		const char *dot;
+
+		if (nm[0] == '.') continue;
+		if (strcmp(nm, "delete.me") == 0 || strcmp(nm, "makefile.zb") == 0) continue;
+
+		path_build(full, sizeof(full), ANGBAND_DIR_SAVE, nm);
+		if (stat(full, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 128) continue;
+
+		strncpy(title_saves[title_save_n].filename, nm, sizeof(title_saves[0].filename) - 1);
+		title_saves[title_save_n].filename[sizeof(title_saves[0].filename) - 1] = '\0';
+
+		/* Strip leading "<uid>." prefix (e.g., "0.Corwin" -> "Corwin") */
+		dot = strchr(nm, '.');
+		if (dot && dot[1])
+			strncpy(title_saves[title_save_n].disp_name, dot + 1, sizeof(title_saves[0].disp_name) - 1);
+		else
+			strncpy(title_saves[title_save_n].disp_name, nm, sizeof(title_saves[0].disp_name) - 1);
+		title_saves[title_save_n].disp_name[sizeof(title_saves[0].disp_name) - 1] = '\0';
+		title_saves[title_save_n].size_kb = (long)((st.st_size + 1023) / 1024);
+		title_save_n++;
+	}
+	closedir(dp);
+
+	if (title_sel > title_save_n) title_sel = title_save_n;
+	if (title_sel < 0) title_sel = 0;
+}
+
+static void title_pick_random_name(void)
+{
+	static const char *presets[] = {
+		"Corwin", "Merlin", "Benedict", "Fiona", "Random",
+		"Kaelen", "Lyra", "Thorin", "Aelindra", "Vesper",
+		"Gareth", "Brand", "Deirdre", "Julian", "Bleys"
+	};
+	static int ridx = 0;
+	int tries = (int)(sizeof(presets) / sizeof(presets[0]));
+	while (tries-- > 0)
+	{
+		const char *cand = presets[ridx % (int)(sizeof(presets) / sizeof(presets[0]))];
+		int dup = 0, i;
+		ridx++;
+		for (i = 0; i < title_save_n; i++)
+			if (strcmp(title_saves[i].disp_name, cand) == 0) { dup = 1; break; }
+		if (!dup)
+		{
+			strncpy(new_hero_name, cand, sizeof(new_hero_name) - 1);
+			new_hero_name[sizeof(new_hero_name) - 1] = '\0';
+			return;
+		}
+	}
+	sprintf(new_hero_name, "Hero%d", title_save_n + 1);
+}
+
 static void draw_graphical_title(void)
 {
-	int left = 10, top = 14, pw = RF_W - 20, ph = RF_H - 28;
-	int has_save = 0;
-	long save_kb = 0;
+	int left = 10, top = 12, pw = RF_W - 20, ph = RF_H - 24;
+	int list_y = top + 196;
+	int row_h = 28;
+	int max_vis = 6;
+	int total = title_save_n + 1; /* Existing saves + "+ New Character" */
+	int start = 0, i;
 	char buf[64];
 
 	if (!dvg_loaded) load_dvg_atlas();
-
-	if (savefile[0])
-	{
-		FILE *fp = fopen(savefile, "rb");
-		if (fp)
-		{
-			long sz;
-			fseek(fp, 0, SEEK_END);
-			sz = ftell(fp);
-			fclose(fp);
-			if (sz > 0) { has_save = 1; save_kb = (sz + 1023) / 1024; }
-		}
-	}
+	if (!title_saves_scanned) scan_title_saves();
+	if (title_sel >= max_vis) start = title_sel - max_vis + 1;
 
 	fill_rect(0, 0, RF_W, RF_H, 10, 12, 22, 255);
 	fill_rect(left, top, pw, ph, 16, 20, 36, 255);
@@ -4638,35 +4929,127 @@ static void draw_graphical_title(void)
 	draw_box(left + 4, top + 4, pw - 8, ph - 8, 125, 105, 60, 255);
 
 	/* Warm crest behind Ancient Red Dragon */
-	fill_rect(RF_W / 2 - 38, top + 28, 76, 124, 34, 24, 38, 255);
-	draw_box(RF_W / 2 - 38, top + 28, 76, 124, 215, 175, 85, 255);
+	fill_rect(RF_W / 2 - 34, top + 18, 68, 108, 34, 24, 38, 255);
+	draw_box(RF_W / 2 - 34, top + 18, 68, 108, 215, 175, 85, 255);
 	if (dvg_loaded)
-		blit_dvg_tile(0x0C, 0x1D, RF_W / 2 - 28, top + 34, 56, 112, 255, 255, 255);
+		blit_dvg_tile(0x0C, 0x1D, RF_W / 2 - 24, top + 24, 48, 96, 255, 255, 255);
 
-	hud_text_rgb(RF_W / 2 - 76, top + 168, 255, 224, 102, "Z A N G B A N D  +", 20);
-	hud_text_rgb(RF_W / 2 - 116, top + 194, 175, 205, 240, "Beta  -  SDL2 + Vivante GC200", 30);
-	hud_text_rgb(RF_W / 2 - 80, top + 214, 140, 165, 205, "RetroFW 2.3+ Edition", 22);
+	hud_text_rgb(RF_W / 2 - 76, top + 136, 255, 224, 102, "Z A N G B A N D  +", 20);
+	hud_text_rgb(RF_W / 2 - 84, top + 160, 185, 195, 225, "The Dungeons of Chaos", 24);
 
-	fill_rect(left + 16, top + 244, pw - 32, 2, 120, 115, 85, 255);
+	fill_rect(left + 12, top + 184, pw - 24, 2, 120, 115, 85, 255);
 
-	/* Primary Launch Button Card */
-	fill_rect(left + 20, top + 264, pw - 40, 62, 34, 62, 115, 255);
-	draw_box(left + 20, top + 264, pw - 40, 62, 240, 210, 110, 255);
-	if (has_save)
+	/* Multi-Character Save List + New Character */
+	for (i = 0; i < max_vis && (start + i) < total; i++)
 	{
-		hud_text_rgb(left + 36, top + 274, 255, 250, 210, "A : Continue Saved Hero", 28);
-		sprintf(buf, "Save Ready (%ld KB)", save_kb);
-		hud_text_rgb(left + 58, top + 298, 150, 240, 165, buf, 26);
-	}
-	else
-	{
-		hud_text_rgb(left + 36, top + 274, 255, 250, 210, "A : Begin New Adventure", 28);
-		hud_text_rgb(left + 54, top + 298, 175, 215, 250, "Create a new character", 26);
+		int idx = start + i;
+		int ry = list_y + i * row_h;
+		int is_new = (idx == title_save_n);
+
+		if (idx == title_sel)
+		{
+			fill_rect(left + 12, ry, pw - 24, row_h - 3, 46, 84, 158, 255);
+			draw_box(left + 12, ry, pw - 24, row_h - 3, 240, 215, 115, 255);
+		}
+		else
+		{
+			fill_rect(left + 12, ry, pw - 24, row_h - 3, 24, 30, 48, 235);
+		}
+
+		if (is_new)
+		{
+			hud_text_rgb(left + 22, ry + 5, 145, 245, 165, "+ New Character", 26);
+		}
+		else
+		{
+			hud_text_rgb(left + 22, ry + 5, 255, 245, 200, title_saves[idx].disp_name, 20);
+			sprintf(buf, "%ld KB", title_saves[idx].size_kb);
+			hud_text_rgb(left + pw - (int)strlen(buf) * hud_cw - 20, ry + 5,
+			             170, 195, 225, buf, 10);
+		}
 	}
 
-	hud_text_rgb(left + 24, top + 348, 195, 205, 225, "Hold L+Pad:Diag   Hold R+Pad:Run", 34);
-	hud_text_rgb(left + 24, top + 368, 195, 205, 225, "Hold Y+Pad:Wheel  R+A:AutoExplore", 34);
-	hud_text_rgb(left + 24, top + 398, 150, 230, 165, "X:Credits   Start:System Menu", 34);
+	fill_rect(left + 12, top + ph - 48, pw - 24, 2, 105, 115, 140, 255);
+	hud_text_rgb(left + 14, top + ph - 40, 150, 235, 150,
+	             (title_sel < title_save_n) ? "A:Continue  X:Delete  St:Sys" : "A:Create Hero   St:System", 34);
+	hud_text_rgb(left + 14, top + ph - 21, 175, 190, 215,
+	             "U/D:Choose Hero   L:Credits", 34);
+}
+
+static void draw_title_new_hero(void)
+{
+	static const char *rows[4] = {
+		"ABCDEFGHIJ",
+		"KLMNOPQRST",
+		"UVWXYZ-_< ",
+		"OK  RND   "
+	};
+	int left = 12, top = 54, pw = RF_W - 24, ph = RF_H - 108;
+	int r, c;
+	char buf[40];
+
+	fill_rect(0, 0, RF_W, RF_H, 0, 0, 0, 165);
+	fill_rect(left, top, pw, ph, 14, 18, 32, 252);
+	draw_box(left, top, pw, ph, 235, 200, 95, 255);
+
+	hud_text_rgb(left + 14, top + 10, 250, 225, 120, "NAME YOUR NEW HERO", 30);
+
+	/* Name input box */
+	fill_rect(left + 14, top + 36, pw - 28, 28, 24, 34, 58, 255);
+	draw_box(left + 14, top + 36, pw - 28, 28, 170, 195, 240, 255);
+	sprintf(buf, "%s_", new_hero_name);
+	hud_text_rgb(left + 22, top + 42, 255, 250, 215, buf, 22);
+
+	/* Compact 3x10 letter grid */
+	for (r = 0; r < 3; r++)
+	{
+		for (c = 0; c < 10; c++)
+		{
+			int gx = left + 12 + c * 27;
+			int gy = top + 82 + r * 44;
+			int sel = (r == new_name_r && c == new_name_c);
+			char lbl[2];
+			lbl[0] = rows[r][c];
+			lbl[1] = '\0';
+			fill_rect(gx, gy, 24, 36, sel ? 65 : 26, sel ? 110 : 34, sel ? 195 : 54, 255);
+			draw_box(gx, gy, 24, 36, sel ? 245 : 90, sel ? 225 : 100, sel ? 120 : 130, 255);
+			hud_text_rgb(gx + 8, gy + 10, 255, 255, 255, lbl, 1);
+		}
+	}
+
+	/* Bottom action row: Start Hero | Random Name | Backspace */
+	for (c = 0; c < 3; c++)
+	{
+		static const char *blab[3] = { "Start Hero", "Random", "Delete" };
+		int bx = left + 12 + c * 92;
+		int by = top + 220;
+		int sel = (new_name_r == 3 && new_name_c == c);
+		fill_rect(bx, by, 86, 36, sel ? 55 : 28, sel ? 125 : 38, sel ? 85 : 56, 255);
+		draw_box(bx, by, 86, 36, sel ? 245 : 105, sel ? 225 : 115, sel ? 120 : 140, 255);
+		hud_text_rgb(bx + 6, by + 10, 255, 255, 255, blab[c], 10);
+	}
+
+	hud_text_rgb(left + 12, top + ph - 46, 150, 235, 150, "A:Type/OK  Y:Random  X:Start", 34);
+	hud_text_rgb(left + 12, top + ph - 24, 210, 195, 165, "B:Backspace / Cancel", 34);
+}
+
+static void draw_title_del_confirm(void)
+{
+	int left = 24, top = 160, pw = RF_W - 48, ph = 136;
+	char buf[48];
+
+	fill_rect(0, 0, RF_W, RF_H, 0, 0, 0, 175);
+	fill_rect(left, top, pw, ph, 22, 16, 24, 252);
+	draw_box(left, top, pw, ph, 235, 95, 85, 255);
+
+	hud_text_rgb(left + 14, top + 14, 255, 125, 110, "DELETE SAVED HERO?", 28);
+	if (title_sel >= 0 && title_sel < title_save_n)
+	{
+		sprintf(buf, "Hero: %s (%ld KB)", title_saves[title_sel].disp_name, title_saves[title_sel].size_kb);
+		hud_text_rgb(left + 14, top + 44, 250, 235, 195, buf, 28);
+	}
+	hud_text_rgb(left + 14, top + 72, 185, 195, 215, "This cannot be undone.", 28);
+	hud_text_rgb(left + 14, top + ph - 28, 150, 240, 155, "A : Yes, Delete    B : Cancel", 30);
 }
 
 /* ------------------------------------------------------------------ */
@@ -4942,7 +5325,15 @@ static void render_level_transition(void)
 static void present_all(void)
 {
 	char hdr[64];
+	Uint32 now;
 	if (!ren) return;
+
+	/* Guarantee >=18ms since last FBIOPAN_DISPLAY so JZ4760B LCDC finishes scanning
+	 * the previous page before GC200 draws to the backbuffer (eliminates full-screen blips!). */
+	now = SDL_GetTicks();
+	if (last_present_ms > 0 && (now - last_present_ms) < 18)
+		SDL_Delay(18 - (now - last_present_ms));
+	pending_redraw = 0;
 
 	if (rf_view_mode != VIEW_ASCII && rf_active_store != NULL && p_ptr)
 	{
@@ -5026,10 +5417,14 @@ static void present_all(void)
 		draw_graphical_mon_info();
 	else if (ui_mode == UI_MSGLOG)
 		draw_graphical_msglog();
+	else if (ui_mode == UI_TITLE_NEW)
+		draw_title_new_hero();
+	else if (ui_mode == UI_TITLE_DEL)
+		draw_title_del_confirm();
 	else if (ui_mode == UI_CHARSHEET)
 		draw_graphical_charsheet();
 	else if (ui_mode == UI_ACTION)
-		draw_list_panel("ACTIONS (Sel/B:Close)", "A:Run  U/D:Move",
+		draw_list_panel("EXPLORE & HERO (Sel/B:Close)", "A:Run  U/D:Move",
 		                cmds_action, n_action, list_sel);
 	else if (ui_mode == UI_SYS)
 	{
@@ -5048,6 +5443,7 @@ static void present_all(void)
 		draw_help();
 
 	SDL_RenderPresent(ren);
+	last_present_ms = SDL_GetTicks();
 }
 
 /* ------------------------------------------------------------------ */
@@ -5297,16 +5693,54 @@ static void handle_key(SDL_Keysym ks, int is_repeat)
 		return;
 	}
 
-	/* Graphical Title Screen Controls (A=Continue/Start, X=Credits, Start=System) */
+	/* Graphical Title Screen Controls (Multi-Save Picker + New Character) */
 	if (ui_mode == UI_NONE && rf_view_mode != VIEW_ASCII && is_title_screen_active())
 	{
-		if (!is_repeat && k == SDLK_LCTRL)
+		int total = title_save_n + 1;
+		if (!title_saves_scanned) { scan_title_saves(); total = title_save_n + 1; }
+
+		if (k == SDLK_UP && total > 0)
 		{
-			sfx_trigger(SOUND_BUY);
-			push_key(' ');
+			title_sel = (title_sel > 0) ? (title_sel - 1) : (total - 1);
+			present_all();
 			return;
 		}
-		if (!is_repeat && k == SDLK_SPACE)
+		if (k == SDLK_DOWN && total > 0)
+		{
+			title_sel = (title_sel + 1 < total) ? (title_sel + 1) : 0;
+			present_all();
+			return;
+		}
+		if (!is_repeat && k == SDLK_LCTRL)
+		{
+			if (title_sel < title_save_n)
+			{
+				/* Load selected saved character! */
+				strncpy(player_name, title_saves[title_sel].disp_name, sizeof(player_name) - 1);
+				player_name[sizeof(player_name) - 1] = '\0';
+				path_build(savefile, sizeof(savefile), ANGBAND_DIR_SAVE,
+				           title_saves[title_sel].filename);
+				sfx_trigger(SOUND_BUY);
+				push_key(' ');
+			}
+			else
+			{
+				/* Open Name Your New Hero screen */
+				title_pick_random_name();
+				new_name_r = 3;
+				new_name_c = 0;
+				ui_mode = UI_TITLE_NEW;
+				present_all();
+			}
+			return;
+		}
+		if (!is_repeat && k == SDLK_SPACE && title_sel < title_save_n)
+		{
+			ui_mode = UI_TITLE_DEL;
+			present_all();
+			return;
+		}
+		if (!is_repeat && k == SDLK_TAB)
 		{
 			title_show_credits = 1;
 			present_all();
@@ -5317,6 +5751,132 @@ static void handle_key(SDL_Keysym ks, int is_repeat)
 			last_tog = now;
 			ui_mode = UI_SYS;
 			list_sel = 0;
+			present_all();
+			return;
+		}
+		return;
+	}
+
+	/* ---- Title: Name Your New Hero ---- */
+	if (ui_mode == UI_TITLE_NEW)
+	{
+		static const char *rows[3] = {
+			"ABCDEFGHIJ",
+			"KLMNOPQRST",
+			"UVWXYZ-_< "
+		};
+		int launch = 0;
+		if (k == SDLK_UP)
+		{
+			new_name_r = (new_name_r > 0) ? (new_name_r - 1) : 3;
+			if (new_name_r == 3 && new_name_c > 2) new_name_c = 2;
+			present_all();
+			return;
+		}
+		if (k == SDLK_DOWN)
+		{
+			new_name_r = (new_name_r < 3) ? (new_name_r + 1) : 0;
+			if (new_name_r == 3 && new_name_c > 2) new_name_c = 2;
+			present_all();
+			return;
+		}
+		if (k == SDLK_LEFT)
+		{
+			int maxc = (new_name_r == 3) ? 2 : 9;
+			new_name_c = (new_name_c > 0) ? (new_name_c - 1) : maxc;
+			present_all();
+			return;
+		}
+		if (k == SDLK_RIGHT)
+		{
+			int maxc = (new_name_r == 3) ? 2 : 9;
+			new_name_c = (new_name_c < maxc) ? (new_name_c + 1) : 0;
+			present_all();
+			return;
+		}
+		if (!is_repeat && k == SDLK_LSHIFT)
+		{
+			title_pick_random_name();
+			present_all();
+			return;
+		}
+		if (!is_repeat && k == SDLK_SPACE)
+		{
+			launch = 1;
+		}
+		if (!is_repeat && (k == SDLK_LCTRL || k == SDLK_RETURN))
+		{
+			if (new_name_r == 3)
+			{
+				if (new_name_c == 0) launch = 1;
+				else if (new_name_c == 1) { title_pick_random_name(); present_all(); return; }
+				else
+				{
+					int len = (int)strlen(new_hero_name);
+					if (len > 0) new_hero_name[len - 1] = '\0';
+					present_all();
+					return;
+				}
+			}
+			else
+			{
+				char ch = rows[new_name_r][new_name_c];
+				int len = (int)strlen(new_hero_name);
+				if (ch == '<')
+				{
+					if (len > 0) new_hero_name[len - 1] = '\0';
+				}
+				else if (ch != ' ' && len < 14)
+				{
+					if (len > 0 && ch >= 'A' && ch <= 'Z')
+						ch = (char)(ch - 'A' + 'a');
+					new_hero_name[len] = ch;
+					new_hero_name[len + 1] = '\0';
+				}
+				present_all();
+				return;
+			}
+		}
+		if (launch)
+		{
+			if (!new_hero_name[0]) title_pick_random_name();
+			strncpy(player_name, new_hero_name, sizeof(player_name) - 1);
+			player_name[sizeof(player_name) - 1] = '\0';
+			process_player_name(TRUE);
+			ui_mode = UI_NONE;
+			sfx_trigger(SOUND_LEVEL);
+			push_key(' ');
+			return;
+		}
+		if (!is_repeat && (k == SDLK_LALT || k == SDLK_ESCAPE))
+		{
+			ui_mode = UI_NONE;
+			present_all();
+			return;
+		}
+		return;
+	}
+
+	/* ---- Title: Delete Save Confirmation ---- */
+	if (ui_mode == UI_TITLE_DEL)
+	{
+		if (!is_repeat && k == SDLK_LCTRL)
+		{
+			if (title_sel >= 0 && title_sel < title_save_n)
+			{
+				char full[1024];
+				path_build(full, sizeof(full), ANGBAND_DIR_SAVE, title_saves[title_sel].filename);
+				remove(full);
+				sfx_trigger(SOUND_DROP);
+				scan_title_saves();
+			}
+			ui_mode = UI_NONE;
+			present_all();
+			return;
+		}
+		if (!is_repeat && (k == SDLK_LALT || k == SDLK_ESCAPE))
+		{
+			ui_mode = UI_NONE;
 			present_all();
 			return;
 		}
@@ -5748,9 +6308,15 @@ static void handle_key(SDL_Keysym ks, int is_repeat)
 		return;
 	}
 
-	/* ---- Graphical Character Sheet ---- */
+	/* ---- Graphical Character Sheet (2 Tabs: Overview | Resists & Skills) ---- */
 	if (ui_mode == UI_CHARSHEET)
 	{
+		if (!is_repeat && (k == SDLK_LEFT || k == SDLK_RIGHT))
+		{
+			ui_char_tab = !ui_char_tab;
+			present_all();
+			return;
+		}
 		if (!is_repeat && k == SDLK_SPACE)
 		{
 			ui_mode = UI_NONE;
@@ -5956,21 +6522,13 @@ static void handle_key(SDL_Keysym ks, int is_repeat)
 		}
 	}
 
-	/* Select: Action menu (first press shows Controls Help) */
+	/* Select: Exploration & Hero Hub (Controls Help lives in Start -> Controls Help) */
 	if (k == SDLK_ESCAPE)
 	{
 		if (is_repeat || !debounced) return;
 		last_tog = now;
-		if (!shown_tip)
-		{
-			shown_tip = 1;
-			ui_mode = UI_HELP;
-		}
-		else
-		{
-			ui_mode = UI_ACTION;
-			list_sel = 0;
-		}
+		ui_mode = UI_ACTION;
+		list_sel = 0;
 		present_all();
 		return;
 	}
@@ -6123,6 +6681,9 @@ static errr Term_xtra_sdl_event(int wait)
 	SDL_Event ev;
 	if (wait)
 	{
+		/* Flush any coalesced mid-turn redraw right as we settle to wait for input! */
+		if (pending_redraw)
+			present_all();
 		if (auto_mode != AUTO_NONE)
 		{
 			while (auto_mode != AUTO_NONE)
@@ -6172,6 +6733,13 @@ static errr Term_xtra_sdl(int n, int v)
 			if (map_writes_this_frame > 12)
 				proj_fx_count = 0;
 			map_writes_this_frame = 0;
+			/* Coalesce redundant sub-VBlank mid-turn flips so LCDC never tears/blips! */
+			if (is_map_graphical_active() && ui_mode == UI_NONE &&
+			    last_present_ms > 0 && (SDL_GetTicks() - last_present_ms) < 18)
+			{
+				pending_redraw = 1;
+				return 0;
+			}
 			present_all();
 			return 0;
 		case TERM_XTRA_SHAPE:
