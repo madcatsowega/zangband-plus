@@ -75,6 +75,9 @@
 #define ACT_MSGLOG    (-16)
 #define ACT_MONINFO   (-17)
 #define ACT_SFX       (-18)
+#define ACT_KNOWLEDGE (-19)
+#define ACT_POWERS    (-20)
+#define ACT_MUTATIONS (-21)
 
 /* Isometric tile sheet constants (64x80 tiles, 16 cols x 40 rows) */
 #define ISO_TW         64
@@ -285,7 +288,8 @@ typedef enum {
 	UI_MON_INFO,
 	UI_MSGLOG,
 	UI_TITLE_NEW,
-	UI_TITLE_DEL
+	UI_TITLE_DEL,
+	UI_KNOWLEDGE
 } ui_mode_t;
 
 static ui_mode_t ui_mode = UI_NONE;
@@ -345,6 +349,7 @@ static int omap_pan_y = 0;
 #define WHEEL_EMPTY 0
 #define WHEEL_ITEM  1
 #define WHEEL_SPELL 2
+#define WHEEL_POWER 3
 
 typedef struct {
 	int kind;           /* WHEEL_EMPTY / WHEEL_ITEM / WHEEL_SPELL */
@@ -449,9 +454,11 @@ typedef struct { const char *title; const cmd_item_t *items; int n; } cmd_page_t
 static const cmd_item_t cmds_action[] = {
 	{ "Auto-Explore      (R+A)", ACT_AUTOEXP,   0 },
 	{ "Overhead Map (Travel)",   ACT_OVERMAP,   0 },
-	{ "Character Sheet",         ACT_CHAR,      0 },
-	{ "Spellbook / Cast",        ACT_SPELL,     0 },
+	{ "Character Sheet & Mut",   ACT_CHAR,      0 },
+	{ "Mutations & Powers  (U)", ACT_MUTATIONS, 0 },
+	{ "Spellbook / Powers",      ACT_SPELL,     0 },
 	{ "Quick-Cast Last",         ACT_QCAST,     0 },
+	{ "Knowledge / Quests  (~)", ACT_KNOWLEDGE, 0 },
 	{ "Monster Lore",            ACT_MONINFO,   0 },
 	{ "Message & Combat Log",    ACT_MSGLOG,    0 },
 	{ "Rest Until Healed",       ACT_REST_FULL, 0 },
@@ -559,20 +566,21 @@ static const cmd_item_t cmds_items[] = {
 	{ "Drop       (d)",    'd', 0 },
 };
 static const cmd_item_t cmds_magic[] = {
-	{ "Spellbook  (m)", ACT_SPELL, 0 },
-	{ "Quick-Cast",     ACT_QCAST, 0 },
+	{ "Spellbook  (m)", ACT_SPELL,  0 },
+	{ "Powers/Mut (U)", ACT_POWERS, 0 },
+	{ "Quick-Cast",     ACT_QCAST,  0 },
 	{ "Browse     (b)", 'b', 0 },
 	{ "Gain spells(G)", 'G', 0 },
-	{ "Racial pwr (U)", 'U', 0 },
 	{ "Pet cmds   (p)", 'p', 0 },
 };
 static const cmd_item_t cmds_info[] = {
-	{ "Character Sheet", ACT_CHAR, 0 },
+	{ "Character Sheet", ACT_CHAR,      0 },
+	{ "Mutations & Pwr", ACT_MUTATIONS, 0 },
+	{ "Knowledge Hub",   ACT_KNOWLEDGE, 0 },
 	{ "Full Char  (C)",  'C', 0 },
-	{ "Overhead Map",    ACT_OVERMAP, 0 },
-	{ "Monster Lore",    ACT_MONINFO, 0 },
-	{ "Message Log",     ACT_MSGLOG, 0 },
-	{ "Knowledge  (~)",  '~', 0 },
+	{ "Overhead Map",    ACT_OVERMAP,   0 },
+	{ "Monster Lore",    ACT_MONINFO,   0 },
+	{ "Message Log",     ACT_MSGLOG,    0 },
 	{ "Quests  Ctrl-Q",  'q', 1 },
 	{ "Help       (?)",  '?', 0 },
 	{ "Options    (=)",  '=', 0 },
@@ -2120,18 +2128,25 @@ static void rebuild_ui_spells(void)
 	if (ui_spell_sel < 0) ui_spell_sel = 0;
 }
 
+static int tk_find_power_letter(const wheel_slot_t *ws, char *out_ch);
+static void rebuild_ui_powers(void);
+
 static void open_graphical_spells(int tab)
 {
-	if (!p_ptr || !character_dungeon || !p_ptr->spell.r[0].realm)
+	if (!p_ptr || !character_dungeon)
 	{
-		push_key(tab ? 'G' : 'm');
+		push_key(tab == 2 ? 'U' : (tab == 1 ? 'G' : 'm'));
 		return;
 	}
 	if (!dvg_loaded) load_dvg_atlas();
 	build_game_tile_maps();
-	ui_spell_tab = tab ? 1 : 0;
+	if (tab == 2 || !p_ptr->spell.r[0].realm)
+		ui_spell_tab = 2;
+	else
+		ui_spell_tab = (tab == 1) ? 1 : 0;
 	ui_spell_sel = 0;
-	rebuild_ui_spells();
+	if (ui_spell_tab == 2) rebuild_ui_powers();
+	else rebuild_ui_spells();
 	ui_mode = UI_SPELL;
 	present_all();
 }
@@ -2350,6 +2365,19 @@ static void fire_wheel_slot(int slot_idx)
 			push_key('m');
 			push_key(bch);
 			push_key(spch);
+		}
+		else
+		{
+			sfx_trigger(SOUND_WARN);
+		}
+	}
+	else if (ws->kind == WHEEL_POWER)
+	{
+		char pch = 0;
+		if (tk_find_power_letter(ws, &pch) && pch)
+		{
+			push_key('U');
+			push_key(pch);
 		}
 		else
 		{
@@ -3792,9 +3820,12 @@ static const char *skill_rating_str(int val, int div, Uint8 *r, Uint8 *g, Uint8 
 	return "Amber";
 }
 
+#include "main-sdl-tk.h"
+
 static void draw_graphical_charsheet(void)
 {
 	static const char *snames[6] = { "STR", "INT", "WIS", "DEX", "CON", "CHR" };
+	static const char *tab_names[3] = { "Overview", "Eq/Flags", "Mutations" };
 	int left = 6, top = 10, pw = RF_W - 12, ph = RF_H - 20;
 	int i, y;
 	char buf[80], sv[16];
@@ -3807,14 +3838,14 @@ static void draw_graphical_charsheet(void)
 	fill_rect(left, top, pw, ph, 14, 18, 30, 250);
 	draw_box(left, top, pw, ph, 185, 165, 105, 255);
 
-	/* Two Tabs: Overview | Resists & Skills */
-	fill_rect(left + 6, top + 6, 144, 22,
-	          ui_char_tab == 0 ? 55 : 26, ui_char_tab == 0 ? 95 : 32, ui_char_tab == 0 ? 175 : 48, 255);
-	hud_text_rgb(left + 32, top + 9, 255, 255, 255, "Overview", 12);
-
-	fill_rect(left + 156, top + 6, 146, 22,
-	          ui_char_tab == 1 ? 55 : 26, ui_char_tab == 1 ? 95 : 32, ui_char_tab == 1 ? 175 : 48, 255);
-	hud_text_rgb(left + 166, top + 9, 255, 255, 255, "Resists & Skills", 16);
+	/* Three Tabs: Overview | Eq/Flags | Mutations */
+	for (i = 0; i < 3; i++)
+	{
+		int tx = left + 6 + i * 99;
+		int act = (ui_char_tab == i);
+		fill_rect(tx, top + 6, 95, 22, act ? 55 : 26, act ? 95 : 32, act ? 175 : 48, 255);
+		hud_text_rgb(tx + 12, top + 9, 255, 255, 255, tab_names[i], 10);
+	}
 
 	fill_rect(left + 4, top + 32, pw - 8, 2, 100, 110, 135, 255);
 
@@ -3824,6 +3855,7 @@ static void draw_graphical_charsheet(void)
 		long next_xp = 0;
 		object_type *wpn = &p_ptr->equipment[EQUIP_WIELD];
 		char buffs[80];
+		int mut_ct = tk_count_mutations_only();
 
 		fill_rect(left + 10, top + 40, 36, 68, 24, 30, 46, 255);
 		draw_box(left + 10, top + 40, 36, 68, 135, 145, 170, 255);
@@ -3837,13 +3869,25 @@ static void draw_graphical_charsheet(void)
 		             player_name[0] ? player_name : "Hero", 28);
 		sprintf(buf, "%s %s", rname, cname);
 		hud_text_rgb(left + 54, top + 58, 190, 215, 250, buf, 28);
-		if (p_ptr->spell.r[0].realm >= 1 && p_ptr->spell.r[0].realm <= 7)
+		if (p_ptr->rp.pclass == CLASS_CHAOS_WARRIOR || (p_ptr->muta2 & MUT2_CHAOS_GIFT))
+		{
+			const char *pname = (p_ptr->chaos_patron >= 0 && p_ptr->chaos_patron < MAX_PATRON)
+			                    ? chaos_patrons[p_ptr->chaos_patron] : "Chaos";
+			sprintf(buf, "Patron: %s  (Mut:%d)", pname, mut_ct);
+			hud_text_rgb(left + 54, top + 76, 250, 185, 115, buf, 29);
+		}
+		else if (p_ptr->spell.r[0].realm >= 1 && p_ptr->spell.r[0].realm <= 7)
 		{
 			sprintf(buf, "%s%s%s",
 			        realm_names[p_ptr->spell.r[0].realm],
 			        (p_ptr->spell.r[1].realm >= 1 && p_ptr->spell.r[1].realm <= 7) ? " / " : "",
 			        (p_ptr->spell.r[1].realm >= 1 && p_ptr->spell.r[1].realm <= 7) ? realm_names[p_ptr->spell.r[1].realm] : "");
 			hud_text_rgb(left + 54, top + 76, 185, 165, 245, buf, 28);
+		}
+		else if (mut_ct > 0)
+		{
+			sprintf(buf, "Mutations: %d (see Tab 3)", mut_ct);
+			hud_text_rgb(left + 54, top + 76, 225, 165, 250, buf, 28);
 		}
 		sprintf(buf, "Lv %-2d  Depth: %d'  Turn:%ld",
 		        (int)p_ptr->lev, (int)p_ptr->depth * 50, (long)turn);
@@ -3919,96 +3963,49 @@ static void draw_graphical_charsheet(void)
 		if (p_ptr->tim.oppose_cold) strcat(buffs, "OpCold ");
 		if (p_ptr->tim.oppose_acid) strcat(buffs, "OpAcid ");
 		if (p_ptr->tim.oppose_elec) strcat(buffs, "OpElec ");
+		if (p_ptr->tim.poisoned)    strcat(buffs, "POIS! ");
+		if (p_ptr->tim.blind)       strcat(buffs, "BLIND! ");
+		if (p_ptr->tim.confused)    strcat(buffs, "CONF! ");
 		hud_text_rgb(left + 12, y + 4, 240, 215, 130, "Active Effects:", 34);
 		hud_text_rgb(left + 12, y + 24, buffs[0] ? 135 : 145, buffs[0] ? 240 : 155, buffs[0] ? 185 : 175,
 		             buffs[0] ? buffs : "None active", 35);
 	}
-	else
+	else if (ui_char_tab == 1)
 	{
-		/* ---- TAB 1: RESISTANCES, ABILITIES & SKILLS ---- */
-		typedef struct { const char *tag; int imm; int res; } res_row_t;
-		res_row_t res[18];
-		int rn = 0;
+		/* ---- TAB 1: ZANGBANDTK EQUIPMENT-BY-SLOT RESISTANCE MATRIX + SKILLS ---- */
+		draw_tk_equip_matrix(left, top + 38, pw);
 
-		res[rn].tag = "Acid "; res[rn].imm = (p_ptr->flags[1] & TR1_IM_ACID) != 0; res[rn].res = ((p_ptr->flags[1] & TR1_RES_ACID) || p_ptr->tim.oppose_acid); rn++;
-		res[rn].tag = "Elec "; res[rn].imm = (p_ptr->flags[1] & TR1_IM_ELEC) != 0; res[rn].res = ((p_ptr->flags[1] & TR1_RES_ELEC) || p_ptr->tim.oppose_elec); rn++;
-		res[rn].tag = "Fire "; res[rn].imm = (p_ptr->flags[1] & TR1_IM_FIRE) != 0; res[rn].res = ((p_ptr->flags[1] & TR1_RES_FIRE) || p_ptr->tim.oppose_fire); rn++;
-		res[rn].tag = "Cold "; res[rn].imm = (p_ptr->flags[1] & TR1_IM_COLD) != 0; res[rn].res = ((p_ptr->flags[1] & TR1_RES_COLD) || p_ptr->tim.oppose_cold); rn++;
-		res[rn].tag = "Pois "; res[rn].imm = (p_ptr->flags[1] & TR1_IM_POIS) != 0; res[rn].res = ((p_ptr->flags[1] & TR1_RES_POIS) || p_ptr->tim.oppose_pois); rn++;
-		res[rn].tag = "Fear "; res[rn].imm = 0; res[rn].res = (p_ptr->flags[1] & TR1_RES_FEAR) != 0; rn++;
-
-		res[rn].tag = "Lite "; res[rn].imm = (p_ptr->flags[3] & TR3_IM_LITE) != 0; res[rn].res = (p_ptr->flags[1] & TR1_RES_LITE) != 0; rn++;
-		res[rn].tag = "Dark "; res[rn].imm = (p_ptr->flags[3] & TR3_IM_DARK) != 0; res[rn].res = (p_ptr->flags[1] & TR1_RES_DARK) != 0; rn++;
-		res[rn].tag = "Blind"; res[rn].imm = 0; res[rn].res = (p_ptr->flags[1] & TR1_RES_BLIND) != 0; rn++;
-		res[rn].tag = "Conf "; res[rn].imm = 0; res[rn].res = (p_ptr->flags[1] & TR1_RES_CONF) != 0; rn++;
-		res[rn].tag = "Sound"; res[rn].imm = 0; res[rn].res = (p_ptr->flags[1] & TR1_RES_SOUND) != 0; rn++;
-		res[rn].tag = "Shard"; res[rn].imm = 0; res[rn].res = (p_ptr->flags[1] & TR1_RES_SHARDS) != 0; rn++;
-
-		res[rn].tag = "Nethr"; res[rn].imm = 0; res[rn].res = (p_ptr->flags[1] & TR1_RES_NETHER) != 0; rn++;
-		res[rn].tag = "Chaos"; res[rn].imm = 0; res[rn].res = (p_ptr->flags[1] & TR1_RES_CHAOS) != 0; rn++;
-		res[rn].tag = "Disen"; res[rn].imm = 0; res[rn].res = (p_ptr->flags[1] & TR1_RES_DISEN) != 0; rn++;
-		res[rn].tag = "FreeA"; res[rn].imm = 0; res[rn].res = (p_ptr->flags[1] & TR1_FREE_ACT) != 0; rn++;
-		res[rn].tag = "HoldL"; res[rn].imm = 0; res[rn].res = (p_ptr->flags[1] & TR1_HOLD_LIFE) != 0; rn++;
-		res[rn].tag = "SeeIv"; res[rn].imm = 0; res[rn].res = ((p_ptr->flags[2] & TR2_SEE_INVIS) || p_ptr->tim.invis); rn++;
-
-		hud_text_rgb(left + 10, top + 40, 240, 215, 130, "Resistances & Immunities:", 34);
-		y = top + 60;
-		for (i = 0; i < rn; i++)
-		{
-			int cx = left + 10 + (i / 6) * 98;
-			int ry = y + (i % 6) * 20;
-			const char *st = res[i].imm ? "IMM" : (res[i].res ? "YES" : "---");
-			Uint8 cr = res[i].imm ? 105 : (res[i].res ? 125 : 110);
-			Uint8 cg = res[i].imm ? 235 : (res[i].res ? 240 : 120);
-			Uint8 cb = res[i].imm ? 255 : (res[i].res ? 140 : 140);
-			sprintf(buf, "%s:%s", res[i].tag, st);
-			hud_text_rgb(cx, ry, cr, cg, cb, buf, 11);
-		}
-
-		/* Extra Passive Abilities */
-		y = top + 186;
-		{
-			char ab[72];
-			ab[0] = '\0';
-			if (p_ptr->flags[2] & TR2_TELEPATHY)   strcat(ab, "ESP ");
-			if (p_ptr->flags[2] & TR2_REGEN)       strcat(ab, "Regen ");
-			if (p_ptr->flags[2] & TR2_FEATHER)     strcat(ab, "Feather ");
-			if (p_ptr->flags[2] & TR2_SLOW_DIGEST) strcat(ab, "SlowDig ");
-			if (ab[0])
-			{
-				sprintf(buf, "Traits: %s", ab);
-				hud_text_rgb(left + 10, y, 165, 225, 255, buf, 35);
-			}
-		}
-
-		/* Core Skills */
-		y = top + 214;
+		y = top + 354;
 		fill_rect(left + 4, y - 4, pw - 8, 2, 100, 110, 135, 255);
-		hud_text_rgb(left + 10, y + 4, 240, 215, 130, "Character Skills:", 34);
-		y += 26;
 		{
-			struct { const char *n; int val; int div; } sk[8];
-			sk[0].n = "Fighting"; sk[0].val = p_ptr->skills[SKILL_THN]; sk[0].div = 12;
-			sk[1].n = "Bows    "; sk[1].val = p_ptr->skills[SKILL_THB]; sk[1].div = 12;
-			sk[2].n = "Saving  "; sk[2].val = p_ptr->skills[SKILL_SAV]; sk[2].div = 10;
-			sk[3].n = "Stealth "; sk[3].val = p_ptr->skills[SKILL_STL]; sk[3].div = 1;
-			sk[4].n = "Percept "; sk[4].val = p_ptr->skills[SKILL_FOS]; sk[4].div = 6;
-			sk[5].n = "Search  "; sk[5].val = p_ptr->skills[SKILL_SNS]; sk[5].div = 6;
-			sk[6].n = "Disarm  "; sk[6].val = p_ptr->skills[SKILL_DIS]; sk[6].div = 8;
-			sk[7].n = "Device  "; sk[7].val = p_ptr->skills[SKILL_DEV]; sk[7].div = 6;
-			for (i = 0; i < 8; i++)
+			struct { const char *n; int val; int div; } sk[6];
+			sk[0].n = "Fight"; sk[0].val = p_ptr->skills[SKILL_THN]; sk[0].div = 12;
+			sk[1].n = "Bows "; sk[1].val = p_ptr->skills[SKILL_THB]; sk[1].div = 12;
+			sk[2].n = "Save "; sk[2].val = p_ptr->skills[SKILL_SAV]; sk[2].div = 10;
+			sk[3].n = "Stlth"; sk[3].val = p_ptr->skills[SKILL_STL]; sk[3].div = 1;
+			sk[4].n = "Disrm"; sk[4].val = p_ptr->skills[SKILL_DIS]; sk[4].div = 8;
+			sk[5].n = "Devic"; sk[5].val = p_ptr->skills[SKILL_DEV]; sk[5].div = 6;
+			for (i = 0; i < 6; i++)
 			{
 				Uint8 sr, sg, sb;
 				const char *rat = skill_rating_str(sk[i].val, sk[i].div, &sr, &sg, &sb);
-				sprintf(buf, "%s : %-9s (%d)", sk[i].n, rat, sk[i].val);
-				hud_text_rgb(left + 12, y + i * 20, sr, sg, sb, buf, 34);
+				int sx = left + 8 + (i / 3) * 150;
+				int sy = y + 4 + (i % 3) * 20;
+				sprintf(buf, "%s:%-9.9s", sk[i].n, rat);
+				hud_text_rgb(sx, sy, sr, sg, sb, buf, 16);
 			}
 		}
+	}
+	else
+	{
+		/* ---- TAB 2: MUTATIONS & RACIAL POWERS (MECHANICAL DETAIL) ---- */
+		draw_tk_charsheet_mutations(left, top, pw, ph);
 	}
 
 	fill_rect(left + 4, top + ph - 26, pw - 8, 2, 100, 110, 135, 255);
 	hud_text_rgb(left + 10, top + ph - 21, 150, 235, 150,
-	             "L/R:Tab  X:ASCII(C)  A/B:Close", 35);
+	             ui_char_tab == 2 ? "L/R:Tab U/D:Sel A:Use Y:Wheel B:Back"
+	                              : "L/R:Tab  X:ASCII(C)  A/B:Close", 36);
 }
 
 static void draw_graphical_obj_card(const object_type *o, const char *desc,
@@ -4104,18 +4101,62 @@ static void draw_graphical_spellbook(void)
 	fill_rect(left, top, pw, ph, 14, 16, 32, 246);
 	draw_box(left, top, pw, ph, 150, 130, 220, 255);
 
-	/* Cast / Study Tabs */
-	fill_rect(left + 6, top + 6, 108, 22,
+	/* Cast / Study / Powers Tabs */
+	fill_rect(left + 5, top + 6, 76, 22,
 	          ui_spell_tab == 0 ? 75 : 26, ui_spell_tab == 0 ? 55 : 28, ui_spell_tab == 0 ? 175 : 52, 255);
-	hud_text_rgb(left + 14, top + 9, 255, 255, 255, "Cast Spell", 12);
+	hud_text_rgb(left + 12, top + 9, 255, 255, 255, "Cast(m)", 8);
 
-	sprintf(hdr, "Study (%d)", (int)(p_ptr ? p_ptr->new_spells : 0));
-	fill_rect(left + 118, top + 6, 108, 22,
+	sprintf(hdr, "Study(%d)", (int)(p_ptr ? p_ptr->new_spells : 0));
+	fill_rect(left + 84, top + 6, 76, 22,
 	          ui_spell_tab == 1 ? 75 : 26, ui_spell_tab == 1 ? 55 : 28, ui_spell_tab == 1 ? 175 : 52, 255);
-	hud_text_rgb(left + 124, top + 9, 255, 255, 255, hdr, 12);
+	hud_text_rgb(left + 89, top + 9, 255, 255, 255, hdr, 9);
 
-	sprintf(hdr, "SP:%d/%d", (int)p_ptr->csp, (int)p_ptr->msp);
-	hud_text_rgb(left + 230, top + 9, 110, 200, 255, hdr, 9);
+	fill_rect(left + 163, top + 6, 76, 22,
+	          ui_spell_tab == 2 ? 75 : 26, ui_spell_tab == 2 ? 55 : 28, ui_spell_tab == 2 ? 175 : 52, 255);
+	hud_text_rgb(left + 168, top + 9, 255, 255, 255, "Pwr(U)", 8);
+
+	sprintf(hdr, "SP:%d", (int)p_ptr->csp);
+	hud_text_rgb(left + 244, top + 9, 110, 200, 255, hdr, 8);
+
+	if (ui_spell_tab == 2)
+	{
+		rebuild_ui_powers();
+		if (ui_spell_sel >= ui_power_n) ui_spell_sel = (ui_power_n > 0) ? (ui_power_n - 1) : 0;
+		if (ui_spell_sel >= max_vis) start = ui_spell_sel - max_vis + 1;
+		sprintf(sub, "Racial & Mutation Powers (%d)  HP:%d", ui_power_n, (int)p_ptr->chp);
+		hud_text_rgb(left + 8, top + 32, 240, 210, 140, sub, 36);
+		fill_rect(left + 2, top + 50, pw - 4, 2, 100, 95, 150, 255);
+		if (ui_power_n == 0)
+		{
+			hud_text_rgb(left + 16, list_y + 24, 175, 180, 205, "No racial or active mutation powers.", 34);
+		}
+		else
+		{
+			for (i = 0; i < max_vis && (start + i) < ui_power_n; i++)
+			{
+				int idx = start + i;
+				ui_power_t *pw_p = &ui_powers[idx];
+				int ry = list_y + i * row_h;
+				int can_use = (p_ptr->lev >= pw_p->level);
+				Uint8 fr = (pw_p->fail >= 50) ? 245 : ((pw_p->fail >= 20) ? 240 : 120);
+				Uint8 fg = (pw_p->fail >= 50) ? 85  : ((pw_p->fail >= 20) ? 205 : 235);
+
+				fill_rect(left + 4, ry, pw - 8, row_h - 2,
+				          idx == ui_spell_sel ? 62 : 22, idx == ui_spell_sel ? 52 : 24, idx == ui_spell_sel ? 140 : 42, 240);
+				if (idx == ui_spell_sel) draw_box(left + 4, ry, pw - 8, row_h - 2, 220, 200, 120, 255);
+
+				hud_text_rgb(left + 10, ry + 1, can_use ? 250 : 145, can_use ? 245 : 145, can_use ? 210 : 165, pw_p->name, 22);
+				sprintf(sub, "%2dC", pw_p->cost);
+				hud_text_rgb(left + 210, ry + 1, 115, 215, 255, sub, 5);
+				sprintf(sub, "%2d%%", pw_p->fail);
+				hud_text_rgb(left + 252, ry + 1, fr, fg, 95, sub, 4);
+				hud_text_rgb(left + 10, ry + 16, 155, 225, 205, pw_p->mech, 35);
+			}
+		}
+		fill_rect(left + 2, top + ph - ftr_h, pw - 4, 2, 100, 95, 150, 255);
+		hud_text_rgb(left + 8, top + ph - ftr_h + 6, 160, 240, 175, "A:Activate Y:Wheel L/R:Tab B:Exit", 36);
+		return;
+	}
 
 	sprintf(sub, "Realms: %s%s%s",
 	        (p_ptr->spell.r[0].realm >= 1 && p_ptr->spell.r[0].realm <= 7) ? realm_names[p_ptr->spell.r[0].realm] : "None",
@@ -4623,6 +4664,19 @@ static void draw_quick_wheel(void)
 				strcpy(meta, "NoBk");
 			}
 		}
+		else if (ws->kind == WHEEL_POWER)
+		{
+			char pch = 0;
+			if (tk_find_power_letter(ws, &pch) && pch)
+			{
+				avail = 1;
+				strcpy(meta, "Pwr");
+			}
+			else
+			{
+				strcpy(meta, "N/A");
+			}
+		}
 
 		if (ws->kind == WHEEL_EMPTY)
 		{
@@ -4747,17 +4801,12 @@ static void draw_graphical_mon_info(void)
 	if (r_ptr->flags[2] & RF2_IM_POIS) { hud_text_rgb(bx, y, 150, 230, 110, "R-Poi", 5); bx += 46; }
 	if (bx > left + 12) y += 22;
 
-	if (r_ptr->flags[3] & (RF3_BR_FIRE | RF3_BR_COLD | RF3_BR_ACID | RF3_BR_ELEC |
-	                       RF3_BR_POIS | RF3_BR_CHAO | RF3_BR_DARK | RF3_BR_NETH))
-	{
-		hud_text_rgb(left + 12, y, 255, 130, 95, "WARNING: Breath Weapon!", 34);
-		y += 22;
-	}
+	draw_tk_mon_spells(r_ptr, left, &y);
 	if (r_ptr->freq_spell > 0)
 	{
 		sprintf(buf, "Magic Frequency: 1 in %d turns", (int)(100 / (r_ptr->freq_spell > 0 ? r_ptr->freq_spell : 1)));
 		hud_text_rgb(left + 12, y, 195, 165, 255, buf, 34);
-		y += 22;
+		y += 20;
 	}
 
 	/* Melee Attacks */
@@ -5423,6 +5472,8 @@ static void present_all(void)
 		draw_title_del_confirm();
 	else if (ui_mode == UI_CHARSHEET)
 		draw_graphical_charsheet();
+	else if (ui_mode == UI_KNOWLEDGE)
+		draw_graphical_knowledge();
 	else if (ui_mode == UI_ACTION)
 		draw_list_panel("EXPLORE & HERO (Sel/B:Close)", "A:Run  U/D:Move",
 		                cmds_action, n_action, list_sel);
@@ -5510,6 +5561,7 @@ static void run_cmd(const cmd_item_t *c)
 	{
 		if (p_ptr && character_dungeon)
 		{
+			ui_char_tab = 0;
 			ui_mode = UI_CHARSHEET;
 			present_all();
 		}
@@ -5518,6 +5570,48 @@ static void run_cmd(const cmd_item_t *c)
 			ui_mode = UI_NONE;
 			present_all();
 			push_key('C');
+		}
+		return;
+	}
+	if (c->ch == ACT_MUTATIONS)
+	{
+		if (p_ptr && character_dungeon)
+		{
+			ui_char_tab = 2;
+			ui_mut_sel = 0;
+			ui_mode = UI_CHARSHEET;
+			present_all();
+		}
+		else
+		{
+			ui_mode = UI_NONE;
+			present_all();
+			push_key('U');
+		}
+		return;
+	}
+	if (c->ch == ACT_POWERS)
+	{
+		open_graphical_spells(2);
+		return;
+	}
+	if (c->ch == ACT_KNOWLEDGE)
+	{
+		if (p_ptr && character_dungeon)
+		{
+			if (!dvg_loaded) load_dvg_atlas();
+			build_game_tile_maps();
+			ui_know_tab = 0;
+			ui_know_sel = 0;
+			rebuild_ui_knowledge();
+			ui_mode = UI_KNOWLEDGE;
+			present_all();
+		}
+		else
+		{
+			ui_mode = UI_NONE;
+			present_all();
+			push_key('~');
 		}
 		return;
 	}
@@ -5997,62 +6091,150 @@ static void handle_key(SDL_Keysym ks, int is_repeat)
 		return;
 	}
 
-	/* ---- Graphical Spellbook Overlay ---- */
+	/* ---- Graphical Knowledge & Progress Hub (5 Tabs) ---- */
+	if (ui_mode == UI_KNOWLEDGE)
+	{
+		if (!is_repeat && (k == SDLK_LEFT || k == SDLK_TAB))
+		{
+			ui_know_tab = (ui_know_tab + 4) % 5;
+			ui_know_sel = 0;
+			rebuild_ui_knowledge();
+			present_all();
+			return;
+		}
+		if (!is_repeat && (k == SDLK_RIGHT || k == SDLK_BACKSPACE))
+		{
+			ui_know_tab = (ui_know_tab + 1) % 5;
+			ui_know_sel = 0;
+			rebuild_ui_knowledge();
+			present_all();
+			return;
+		}
+		if (k == SDLK_UP && ui_know_n > 0)
+		{
+			ui_know_sel = (ui_know_sel > 0) ? (ui_know_sel - 1) : (ui_know_n - 1);
+			present_all();
+			return;
+		}
+		if (k == SDLK_DOWN && ui_know_n > 0)
+		{
+			ui_know_sel = (ui_know_sel + 1) % ui_know_n;
+			present_all();
+			return;
+		}
+		if (!is_repeat && (k == SDLK_LCTRL || k == SDLK_RETURN) && ui_know_n > 0 && ui_know_tab == 1)
+		{
+			int ridx = ui_know_rows[ui_know_sel].mon_ridx;
+			if (ridx > 0)
+			{
+				ui_mon_ridx = ridx;
+				ui_mode = UI_MON_INFO;
+				present_all();
+				return;
+			}
+		}
+		if (!is_repeat && k == SDLK_SPACE) /* X = Full ASCII Knowledge (~) */
+		{
+			ui_mode = UI_NONE;
+			present_all();
+			push_key('~');
+			return;
+		}
+		if (!is_repeat && (k == SDLK_LALT || k == SDLK_ESCAPE))
+		{
+			ui_mode = UI_NONE;
+			present_all();
+		}
+		return;
+	}
+
+	/* ---- Graphical Spellbook & Powers Overlay (3 Tabs: Cast | Study | Powers) ---- */
 	if (ui_mode == UI_SPELL)
 	{
-		if (k == SDLK_UP && ui_spell_n > 0)
+		int cnt = (ui_spell_tab == 2) ? ui_power_n : ui_spell_n;
+		if (k == SDLK_UP && cnt > 0)
 		{
-			ui_spell_sel = (ui_spell_sel > 0) ? (ui_spell_sel - 1) : (ui_spell_n - 1);
+			ui_spell_sel = (ui_spell_sel > 0) ? (ui_spell_sel - 1) : (cnt - 1);
 			present_all();
 			return;
 		}
-		if (k == SDLK_DOWN && ui_spell_n > 0)
+		if (k == SDLK_DOWN && cnt > 0)
 		{
-			ui_spell_sel = (ui_spell_sel + 1 < ui_spell_n) ? (ui_spell_sel + 1) : 0;
+			ui_spell_sel = (ui_spell_sel + 1 < cnt) ? (ui_spell_sel + 1) : 0;
 			present_all();
 			return;
 		}
-		if (!is_repeat && (k == SDLK_LEFT || k == SDLK_RIGHT))
+		if (!is_repeat && (k == SDLK_LEFT || k == SDLK_TAB))
 		{
-			ui_spell_tab = !ui_spell_tab;
+			ui_spell_tab = (ui_spell_tab + 2) % 3;
 			ui_spell_sel = 0;
-			rebuild_ui_spells();
+			if (ui_spell_tab == 2) rebuild_ui_powers(); else rebuild_ui_spells();
 			present_all();
 			return;
 		}
-		if (!is_repeat && k == SDLK_LSHIFT && ui_spell_n > 0 && ui_spell_tab == 0)
+		if (!is_repeat && (k == SDLK_RIGHT || k == SDLK_BACKSPACE))
 		{
-			ui_spell_t *sp = &ui_spells[ui_spell_sel];
+			ui_spell_tab = (ui_spell_tab + 1) % 3;
+			ui_spell_sel = 0;
+			if (ui_spell_tab == 2) rebuild_ui_powers(); else rebuild_ui_spells();
+			present_all();
+			return;
+		}
+		if (!is_repeat && k == SDLK_LSHIFT && cnt > 0 && (ui_spell_tab == 0 || ui_spell_tab == 2))
+		{
 			memset(&wheel_pending_bind, 0, sizeof(wheel_pending_bind));
-			wheel_pending_bind.kind = WHEEL_SPELL;
-			wheel_pending_bind.spell_realm = sp->realm;
-			wheel_pending_bind.spell_idx = sp->spell_idx;
-			strncpy(wheel_pending_bind.label, sp->name, sizeof(wheel_pending_bind.label) - 1);
+			if (ui_spell_tab == 0)
+			{
+				ui_spell_t *sp = &ui_spells[ui_spell_sel];
+				wheel_pending_bind.kind = WHEEL_SPELL;
+				wheel_pending_bind.spell_realm = sp->realm;
+				wheel_pending_bind.spell_idx = sp->spell_idx;
+				strncpy(wheel_pending_bind.label, sp->name, sizeof(wheel_pending_bind.label) - 1);
+			}
+			else
+			{
+				ui_power_t *pw_p = &ui_powers[ui_spell_sel];
+				wheel_pending_bind.kind = WHEEL_POWER;
+				wheel_pending_bind.spell_realm = pw_p->is_racial ? 0 : 1;
+				wheel_pending_bind.spell_idx = (int)pw_p->mut_mask;
+				strncpy(wheel_pending_bind.label, pw_p->name, sizeof(wheel_pending_bind.label) - 1);
+			}
 			wheel_bind_return = UI_SPELL;
 			ui_mode = UI_BIND_WHEEL;
 			present_all();
 			return;
 		}
-		if (!is_repeat && (k == SDLK_LCTRL || k == SDLK_RETURN) && ui_spell_n > 0)
+		if (!is_repeat && (k == SDLK_LCTRL || k == SDLK_RETURN) && cnt > 0)
 		{
-			ui_spell_t sp = ui_spells[ui_spell_sel];
-			ui_mode = UI_NONE;
-			present_all();
-			if (ui_spell_tab == 0)
+			if (ui_spell_tab == 2)
 			{
-				qcast_book = sp.book_slot;
-				qcast_spell = sp.spell_ch;
-				strncpy(qcast_name, sp.name, sizeof(qcast_name) - 1);
-				qcast_name[sizeof(qcast_name) - 1] = '\0';
-				push_key('m');
-				push_key(sp.book_slot);
-				push_key(sp.spell_ch);
+				char pch = ui_powers[ui_spell_sel].letter;
+				ui_mode = UI_NONE;
+				present_all();
+				push_key('U');
+				push_key(pch);
 			}
 			else
 			{
-				push_key('G');
-				push_key(sp.book_slot);
-				push_key(sp.spell_ch);
+				ui_spell_t sp = ui_spells[ui_spell_sel];
+				ui_mode = UI_NONE;
+				present_all();
+				if (ui_spell_tab == 0)
+				{
+					qcast_book = sp.book_slot;
+					qcast_spell = sp.spell_ch;
+					strncpy(qcast_name, sp.name, sizeof(qcast_name) - 1);
+					qcast_name[sizeof(qcast_name) - 1] = '\0';
+					push_key('m');
+					push_key(sp.book_slot);
+					push_key(sp.spell_ch);
+				}
+				else
+				{
+					push_key('G');
+					push_key(sp.book_slot);
+					push_key(sp.spell_ch);
+				}
 			}
 			return;
 		}
@@ -6308,14 +6490,60 @@ static void handle_key(SDL_Keysym ks, int is_repeat)
 		return;
 	}
 
-	/* ---- Graphical Character Sheet (2 Tabs: Overview | Resists & Skills) ---- */
+	/* ---- Graphical Character Sheet (3 Tabs: Overview | Eq/Flags | Mutations) ---- */
 	if (ui_mode == UI_CHARSHEET)
 	{
-		if (!is_repeat && (k == SDLK_LEFT || k == SDLK_RIGHT))
+		if (!is_repeat && (k == SDLK_LEFT || k == SDLK_TAB))
 		{
-			ui_char_tab = !ui_char_tab;
+			ui_char_tab = (ui_char_tab + 2) % 3;
 			present_all();
 			return;
+		}
+		if (!is_repeat && (k == SDLK_RIGHT || k == SDLK_BACKSPACE))
+		{
+			ui_char_tab = (ui_char_tab + 1) % 3;
+			present_all();
+			return;
+		}
+		if (ui_char_tab == 2 && ui_mut_n > 0)
+		{
+			if (k == SDLK_UP)
+			{
+				ui_mut_sel = (ui_mut_sel > 0) ? (ui_mut_sel - 1) : (ui_mut_n - 1);
+				present_all();
+				return;
+			}
+			if (k == SDLK_DOWN)
+			{
+				ui_mut_sel = (ui_mut_sel + 1) % ui_mut_n;
+				present_all();
+				return;
+			}
+			if (!is_repeat && (k == SDLK_LCTRL || k == SDLK_RETURN))
+			{
+				if (ui_muts[ui_mut_sel].power_ch)
+				{
+					char pch = ui_muts[ui_mut_sel].power_ch;
+					ui_mode = UI_NONE;
+					present_all();
+					push_key('U');
+					push_key(pch);
+					return;
+				}
+			}
+			if (!is_repeat && k == SDLK_LSHIFT && ui_muts[ui_mut_sel].power_ch)
+			{
+				ui_mut_entry_t *e = &ui_muts[ui_mut_sel];
+				memset(&wheel_pending_bind, 0, sizeof(wheel_pending_bind));
+				wheel_pending_bind.kind = WHEEL_POWER;
+				wheel_pending_bind.spell_realm = (e->kind == 3) ? 0 : 1;
+				wheel_pending_bind.spell_idx = (int)e->mask;
+				strncpy(wheel_pending_bind.label, e->title, sizeof(wheel_pending_bind.label) - 1);
+				wheel_bind_return = UI_CHARSHEET;
+				ui_mode = UI_BIND_WHEEL;
+				present_all();
+				return;
+			}
 		}
 		if (!is_repeat && k == SDLK_SPACE)
 		{
